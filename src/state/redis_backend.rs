@@ -1,8 +1,10 @@
+use crate::config::daemon_config::{inject_redis_password, RedisConnectionTarget};
 use dashmap::DashMap;
-use redis::Commands;
+use redis::{Commands, FromRedisValue};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 pub const PUBSUB_CHANNEL: &str = "rb:pubsub:updates";
 
@@ -65,17 +67,294 @@ pub trait ClusterBackend: Send + Sync {
     fn set_raw_kv(&self, key: &str, value: &str, ttl_secs: Option<u64>) -> anyhow::Result<()>;
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RedisRole {
+    Master { replica_count: usize },
+    Replica { master_host: String, master_port: u16 },
+    Other(String),
+}
+
+pub fn query_redis_role(conn: &mut redis::Connection) -> anyhow::Result<RedisRole> {
+    let value: redis::Value = redis::cmd("ROLE").query(conn)?;
+    let items = match value {
+        redis::Value::Array(items) if !items.is_empty() => items,
+        other => anyhow::bail!("Unexpected ROLE response format: {:?}", other),
+    };
+
+    let role_name = String::from_redis_value(&items[0])?.to_ascii_lowercase();
+    match role_name.as_str() {
+        "master" => {
+            let replica_count = match items.get(2) {
+                Some(redis::Value::Array(replicas)) => replicas.len(),
+                _ => 0,
+            };
+            Ok(RedisRole::Master { replica_count })
+        }
+        "slave" | "replica" => {
+            let host_val = items
+                .get(1)
+                .ok_or_else(|| anyhow::anyhow!("ROLE replica response missing master host"))?;
+            let port_val = items
+                .get(2)
+                .ok_or_else(|| anyhow::anyhow!("ROLE replica response missing master port"))?;
+            let master_host = String::from_redis_value(host_val)?;
+            let master_port = u16::from_redis_value(port_val)?;
+            Ok(RedisRole::Replica {
+                master_host,
+                master_port,
+            })
+        }
+        other => Ok(RedisRole::Other(other.to_string())),
+    }
+}
+
+fn redact_redis_url(url: &str) -> String {
+    if let Some(scheme_idx) = url.find("://") {
+        let scheme = &url[..scheme_idx + 3];
+        let rest = &url[scheme_idx + 3..];
+        let suffix_idx = rest.find(&['/', '?', '#'][..]).unwrap_or(rest.len());
+        let authority = &rest[..suffix_idx];
+        let suffix = &rest[suffix_idx..];
+        if let Some(at_idx) = authority.rfind('@') {
+            return format!("{}{}{}", scheme, &authority[at_idx + 1..], suffix);
+        }
+        return url.to_string();
+    }
+    if let Some(at_idx) = url.rfind('@') {
+        return url[at_idx + 1..].to_string();
+    }
+    url.to_string()
+}
+
+fn rewrite_redis_url_host_port(
+    url: &str,
+    new_host: &str,
+    new_port: u16,
+) -> anyhow::Result<String> {
+    let scheme_idx = url
+        .find("://")
+        .ok_or_else(|| anyhow::anyhow!("Invalid Redis URL (missing scheme)"))?;
+    let scheme = &url[..scheme_idx + 3];
+    let rest = &url[scheme_idx + 3..];
+    let suffix_idx = rest.find(&['/', '?', '#'][..]).unwrap_or(rest.len());
+    let authority = &rest[..suffix_idx];
+    let suffix = &rest[suffix_idx..];
+
+    let userinfo = match authority.rfind('@') {
+        Some(at_idx) => &authority[..=at_idx],
+        None => "",
+    };
+
+    let formatted_host = if new_host.contains(':') && !new_host.starts_with('[') {
+        format!("[{}]", new_host)
+    } else {
+        new_host.to_string()
+    };
+
+    Ok(format!(
+        "{}{}{}:{}{}",
+        scheme, userinfo, formatted_host, new_port, suffix
+    ))
+}
+
+fn normalize_sentinel_nodes(nodes: &[String], sentinel_password: Option<&str>) -> Vec<String> {
+    let pw = sentinel_password.filter(|p| !p.is_empty());
+    nodes
+        .iter()
+        .filter_map(|entry| {
+            let trimmed = entry.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let normalized = if trimmed.contains("://") {
+                trimmed.to_string()
+            } else {
+                format!("redis://{}", trimmed)
+            };
+            Some(match pw {
+                Some(pass) => inject_redis_password(&normalized, pass),
+                None => normalized,
+            })
+        })
+        .collect()
+}
+
+fn is_failover_error(err: &redis::RedisError) -> bool {
+    if matches!(err.kind(), redis::ErrorKind::ReadOnly) {
+        return true;
+    }
+    if err.is_io_error() || err.is_connection_dropped() {
+        return true;
+    }
+    err.to_string().to_ascii_uppercase().contains("READONLY")
+}
+
+pub enum RedisConnector {
+    Standalone {
+        original_url: String,
+        active_client: Mutex<redis::Client>,
+        description: String,
+    },
+    Sentinel {
+        client: Mutex<redis::sentinel::SentinelClient>,
+        description: String,
+    },
+}
+
+impl RedisConnector {
+    pub fn standalone(url: &str) -> anyhow::Result<Self> {
+        let client = redis::Client::open(url)?;
+        let description = format!("Standalone({})", redact_redis_url(url));
+        Ok(Self::Standalone {
+            original_url: url.to_string(),
+            active_client: Mutex::new(client),
+            description,
+        })
+    }
+
+    pub fn sentinel(
+        nodes: &[String],
+        master_name: &str,
+        password: Option<String>,
+    ) -> anyhow::Result<Self> {
+        let normalized_nodes = normalize_sentinel_nodes(nodes, None);
+        let node_info = redis::sentinel::SentinelNodeConnectionInfo {
+            tls_mode: None,
+            redis_connection_info: Some(redis::RedisConnectionInfo {
+                password,
+                ..Default::default()
+            }),
+        };
+        let client = redis::sentinel::SentinelClient::build(
+            normalized_nodes.clone(),
+            master_name.to_string(),
+            Some(node_info),
+            redis::sentinel::SentinelServerType::Master,
+        )?;
+        let redacted_nodes: Vec<String> = normalized_nodes
+            .iter()
+            .map(|n| redact_redis_url(n))
+            .collect();
+        let description = format!(
+            "Sentinel(master={}, nodes=[{}])",
+            master_name,
+            redacted_nodes.join(", ")
+        );
+        Ok(Self::Sentinel {
+            client: Mutex::new(client),
+            description,
+        })
+    }
+
+    pub fn get_connection(&self) -> anyhow::Result<redis::Connection> {
+        match self {
+            Self::Standalone { active_client, .. } => {
+                let client = {
+                    let guard = active_client
+                        .lock()
+                        .map_err(|e| anyhow::anyhow!("Redis client mutex poisoned: {}", e))?;
+                    guard.clone()
+                };
+                Ok(client.get_connection()?)
+            }
+            Self::Sentinel { client, .. } => {
+                let mut guard = client
+                    .lock()
+                    .map_err(|e| anyhow::anyhow!("Redis sentinel mutex poisoned: {}", e))?;
+                Ok(guard.get_connection()?)
+            }
+        }
+    }
+
+    fn set_standalone_client(&self, new_client: redis::Client) -> anyhow::Result<()> {
+        if let Self::Standalone { active_client, .. } = self {
+            let mut guard = active_client
+                .lock()
+                .map_err(|e| anyhow::anyhow!("Redis client mutex poisoned: {}", e))?;
+            *guard = new_client;
+        }
+        Ok(())
+    }
+
+    pub fn refresh_master(&self) -> anyhow::Result<()> {
+        match self {
+            Self::Standalone {
+                original_url,
+                active_client,
+                ..
+            } => {
+                let orig_client = redis::Client::open(original_url.as_str())?;
+                let mut conn = orig_client.get_connection()?;
+                let () = redis::cmd("PING").query(&mut conn)?;
+                match query_redis_role(&mut conn)? {
+                    RedisRole::Master { .. } => {
+                        let mut guard = active_client
+                            .lock()
+                            .map_err(|e| anyhow::anyhow!("Redis client mutex poisoned: {}", e))?;
+                        *guard = orig_client;
+                        Ok(())
+                    }
+                    RedisRole::Replica {
+                        master_host,
+                        master_port,
+                    } => {
+                        let redirected_url =
+                            rewrite_redis_url_host_port(original_url, &master_host, master_port)?;
+                        let master_client = redis::Client::open(redirected_url.as_str())?;
+                        let mut master_conn = master_client.get_connection()?;
+                        let () = redis::cmd("PING").query(&mut master_conn)?;
+                        match query_redis_role(&mut master_conn)? {
+                            RedisRole::Master { .. } => {
+                                let mut guard = active_client.lock().map_err(|e| {
+                                    anyhow::anyhow!("Redis client mutex poisoned: {}", e)
+                                })?;
+                                *guard = master_client;
+                                Ok(())
+                            }
+                            other => anyhow::bail!(
+                                "Redirected Redis node {} is not master (role: {:?})",
+                                redact_redis_url(&redirected_url),
+                                other
+                            ),
+                        }
+                    }
+                    RedisRole::Other(role) => anyhow::bail!(
+                        "Unexpected Redis role '{}' at {}",
+                        role,
+                        redact_redis_url(original_url)
+                    ),
+                }
+            }
+            Self::Sentinel { .. } => {
+                // SentinelClient::get_connection() always re-queries SENTINEL MASTERS and ROLE.
+                Ok(())
+            }
+        }
+    }
+
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Standalone { description, .. } => description.clone(),
+            Self::Sentinel { description, .. } => description.clone(),
+        }
+    }
+
+    pub fn is_sentinel(&self) -> bool {
+        matches!(self, Self::Sentinel { .. })
+    }
+}
+
 struct RedisConnectionPool {
-    client: redis::Client,
-    pool: std::sync::Mutex<Vec<redis::Connection>>,
+    connector: Arc<RedisConnector>,
+    conns: Mutex<Vec<redis::Connection>>,
     max_size: usize,
 }
 
 impl RedisConnectionPool {
-    fn new(client: redis::Client, max_size: usize) -> Self {
+    fn new(connector: Arc<RedisConnector>, max_size: usize) -> Self {
         Self {
-            client,
-            pool: std::sync::Mutex::new(Vec::with_capacity(max_size)),
+            connector,
+            conns: Mutex::new(Vec::with_capacity(max_size)),
             max_size,
         }
     }
@@ -83,65 +362,263 @@ impl RedisConnectionPool {
     fn acquire(&self) -> anyhow::Result<redis::Connection> {
         let conn_opt = {
             let mut guard = self
-                .pool
+                .conns
                 .lock()
                 .map_err(|e| anyhow::anyhow!("Redis pool mutex poisoned: {}", e))?;
             guard.pop()
         };
         match conn_opt {
             Some(c) => Ok(c),
-            None => {
-                let c = self.client.get_connection()?;
-                Ok(c)
-            }
+            None => self.connector.get_connection(),
         }
     }
 
     fn release(&self, conn: redis::Connection) {
-        if let Ok(mut guard) = self.pool.lock() {
+        if let Ok(mut guard) = self.conns.lock() {
             if guard.len() < self.max_size {
                 guard.push(conn);
             }
         }
     }
+
+    pub fn clear(&self) {
+        if let Ok(mut guard) = self.conns.lock() {
+            guard.clear();
+        }
+    }
 }
 
 pub struct RedisClusterBackend {
-    client: redis::Client,
+    connector: Arc<RedisConnector>,
     pool: RedisConnectionPool,
 }
 
 impl RedisClusterBackend {
     pub fn new(redis_url: &str) -> anyhow::Result<Self> {
-        let client = redis::Client::open(redis_url)?;
-        // Verify connectivity and credentials eagerly
-        let mut conn = client.get_connection()?;
-        let () = redis::cmd("PING").query(&mut conn)?;
-        let pool = RedisConnectionPool::new(client.clone(), 32);
-        pool.release(conn);
-        Ok(Self { client, pool })
+        Self::from_target(&RedisConnectionTarget::Standalone {
+            url: redis_url.to_string(),
+        })
     }
 
-    pub fn client(&self) -> redis::Client {
-        self.client.clone()
-    }
-
-    fn with_conn<T, F>(&self, f: F) -> anyhow::Result<T>
-    where
-        F: FnOnce(&mut redis::Connection) -> anyhow::Result<T>,
-    {
-        let mut conn = self.pool.acquire()?;
-        let res = f(&mut conn);
-        match res {
-            Ok(val) => {
-                self.pool.release(conn);
-                Ok(val)
-            }
-            Err(e) => {
-                // On error, do not return potentially broken connection to pool
-                Err(e)
+    pub fn from_target(target: &RedisConnectionTarget) -> anyhow::Result<Self> {
+        match target {
+            RedisConnectionTarget::Standalone { url } => Self::connect_standalone(url),
+            RedisConnectionTarget::Sentinel {
+                nodes,
+                master_name,
+                password,
+                sentinel_password,
+                fallback_url,
+            } => {
+                let effective_nodes =
+                    normalize_sentinel_nodes(nodes, sentinel_password.as_deref());
+                match Self::connect_sentinel(&effective_nodes, master_name, password.clone()) {
+                    Ok(backend) => Ok(backend),
+                    Err(sentinel_err) => {
+                        if let Some(ref url) = fallback_url {
+                            let connector = Arc::new(RedisConnector::standalone(url)?);
+                            let mut conn = connector.get_connection().map_err(|fb_err| {
+                                anyhow::anyhow!(
+                                    "Redis Sentinel discovery failed ({}); fallback to {} also failed ({})",
+                                    sentinel_err,
+                                    redact_redis_url(url),
+                                    fb_err
+                                )
+                            })?;
+                            let () = redis::cmd("PING").query(&mut conn)?;
+                            match query_redis_role(&mut conn)? {
+                                RedisRole::Master { replica_count: 0 } => {
+                                    println!(
+                                        "Redis Sentinel unavailable ({}); verified standalone master (0 replicas) at {}, falling back to standalone mode",
+                                        sentinel_err,
+                                        redact_redis_url(url)
+                                    );
+                                    let pool = RedisConnectionPool::new(Arc::clone(&connector), 32);
+                                    pool.release(conn);
+                                    Ok(Self { connector, pool })
+                                }
+                                RedisRole::Master { replica_count } => {
+                                    anyhow::bail!(
+                                        "Redis Sentinel unavailable ({}); refusing standalone fallback to replicated master at {} ({} replicas)",
+                                        sentinel_err,
+                                        redact_redis_url(url),
+                                        replica_count
+                                    );
+                                }
+                                RedisRole::Replica {
+                                    master_host,
+                                    master_port,
+                                } => {
+                                    anyhow::bail!(
+                                        "Redis Sentinel unavailable ({}); refusing standalone fallback to replica at {} (master {}:{})",
+                                        sentinel_err,
+                                        redact_redis_url(url),
+                                        master_host,
+                                        master_port
+                                    );
+                                }
+                                RedisRole::Other(role) => {
+                                    anyhow::bail!(
+                                        "Redis Sentinel unavailable ({}); refusing standalone fallback to node with role '{}' at {}",
+                                        sentinel_err,
+                                        role,
+                                        redact_redis_url(url)
+                                    );
+                                }
+                            }
+                        } else {
+                            Err(sentinel_err)
+                        }
+                    }
+                }
             }
         }
+    }
+
+    pub fn from_target_with_retries(
+        target: &RedisConnectionTarget,
+        max_attempts: usize,
+        backoffs: &[Duration],
+    ) -> anyhow::Result<Self> {
+        let attempts = max_attempts.max(1);
+        let mut last_err = None;
+        for attempt in 0..attempts {
+            match Self::from_target(target) {
+                Ok(backend) => return Ok(backend),
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt + 1 < attempts {
+                        let delay = backoffs
+                            .get(attempt)
+                            .or_else(|| backoffs.last())
+                            .copied()
+                            .unwrap_or_else(|| Duration::from_secs(1));
+                        std::thread::sleep(delay);
+                    }
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("Failed to connect to Redis")))
+    }
+
+    fn connect_standalone(url: &str) -> anyhow::Result<Self> {
+        let connector = Arc::new(RedisConnector::standalone(url)?);
+        let mut conn = connector.get_connection()?;
+        let () = redis::cmd("PING").query(&mut conn)?;
+        match query_redis_role(&mut conn)? {
+            RedisRole::Master { .. } => {
+                let pool = RedisConnectionPool::new(Arc::clone(&connector), 32);
+                pool.release(conn);
+                Ok(Self { connector, pool })
+            }
+            RedisRole::Replica {
+                master_host,
+                master_port,
+            } => {
+                drop(conn);
+                let redirected_url =
+                    rewrite_redis_url_host_port(url, &master_host, master_port)?;
+                let master_client = redis::Client::open(redirected_url.as_str())?;
+                let mut master_conn = master_client.get_connection()?;
+                let () = redis::cmd("PING").query(&mut master_conn)?;
+                match query_redis_role(&mut master_conn)? {
+                    RedisRole::Master { .. } => {
+                        connector.set_standalone_client(master_client)?;
+                        let pool = RedisConnectionPool::new(Arc::clone(&connector), 32);
+                        pool.release(master_conn);
+                        Ok(Self { connector, pool })
+                    }
+                    other => anyhow::bail!(
+                        "Redirected Redis node {} is not master (role: {:?})",
+                        redact_redis_url(&redirected_url),
+                        other
+                    ),
+                }
+            }
+            RedisRole::Other(role) => anyhow::bail!(
+                "Unexpected Redis role '{}' at {}",
+                role,
+                redact_redis_url(url)
+            ),
+        }
+    }
+
+    fn connect_sentinel(
+        nodes: &[String],
+        master_name: &str,
+        password: Option<String>,
+    ) -> anyhow::Result<Self> {
+        let connector = Arc::new(RedisConnector::sentinel(nodes, master_name, password)?);
+        let mut conn = connector.get_connection()?;
+        let () = redis::cmd("PING").query(&mut conn)?;
+        match query_redis_role(&mut conn)? {
+            RedisRole::Master { .. } => {
+                let pool = RedisConnectionPool::new(Arc::clone(&connector), 32);
+                pool.release(conn);
+                Ok(Self { connector, pool })
+            }
+            other => anyhow::bail!(
+                "Redis Sentinel '{}' resolved non-master node (role: {:?})",
+                master_name,
+                other
+            ),
+        }
+    }
+
+    pub fn connector(&self) -> Arc<RedisConnector> {
+        Arc::clone(&self.connector)
+    }
+
+    fn with_conn<T, F>(&self, mut f: F) -> anyhow::Result<T>
+    where
+        F: FnMut(&mut redis::Connection) -> redis::RedisResult<T>,
+    {
+        const RETRY_BACKOFFS: [Duration; 2] =
+            [Duration::from_millis(50), Duration::from_millis(200)];
+
+        let mut last_err: anyhow::Error = match self.pool.acquire() {
+            Ok(mut conn) => match f(&mut conn) {
+                Ok(val) => {
+                    self.pool.release(conn);
+                    return Ok(val);
+                }
+                Err(e) if is_failover_error(&e) => {
+                    drop(conn);
+                    e.into()
+                }
+                Err(e) => {
+                    // Non-failover error; drop potentially dirty connection without retrying
+                    return Err(e.into());
+                }
+            },
+            Err(e) => e,
+        };
+
+        self.pool.clear();
+
+        for backoff in RETRY_BACKOFFS {
+            std::thread::sleep(backoff);
+            let _ = self.connector.refresh_master();
+            match self.connector.get_connection() {
+                Ok(mut fresh_conn) => match f(&mut fresh_conn) {
+                    Ok(val) => {
+                        self.pool.release(fresh_conn);
+                        return Ok(val);
+                    }
+                    Err(e) if is_failover_error(&e) => {
+                        drop(fresh_conn);
+                        self.pool.clear();
+                        last_err = e.into();
+                    }
+                    Err(e) => return Err(e.into()),
+                },
+                Err(e) => {
+                    last_err = e;
+                }
+            }
+        }
+
+        Err(last_err)
     }
 
     fn store_key(store_name: &str) -> String {
@@ -290,21 +767,25 @@ impl ClusterBackend for RedisClusterBackend {
         records: &HashMap<String, Map<String, Value>>,
     ) -> anyhow::Result<()> {
         let rkey = Self::store_key(store_name);
+        let serialized_records: Vec<(&String, String)> = records
+            .iter()
+            .map(|(k, v)| Ok((k, serde_json::to_string(v)?)))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let notification = json!({
+            "op": "replace",
+            "store": store_name,
+        })
+        .to_string();
+
         self.with_conn(|conn| {
             let mut pipe = redis::pipe();
             pipe.atomic();
             pipe.del(&rkey);
-            for (k, v) in records {
-                let serialized = serde_json::to_string(v)?;
-                pipe.hset(&rkey, k, serialized);
+            for (k, serialized) in &serialized_records {
+                pipe.hset(&rkey, *k, serialized);
             }
             let () = pipe.query(conn)?;
-            let notification = json!({
-                "op": "replace",
-                "store": store_name,
-            })
-            .to_string();
-            let _: () = conn.publish(PUBSUB_CHANNEL, notification)?;
+            let _: () = conn.publish(PUBSUB_CHANNEL, &notification)?;
             Ok(())
         })
     }
@@ -684,19 +1165,21 @@ pub fn process_pubsub_payload(state: &crate::state::StateStore, payload: &str) {
 }
 
 pub fn spawn_redis_pubsub_task(
-    client: redis::Client,
+    connector: Arc<RedisConnector>,
     state: Arc<crate::state::StateStore>,
     shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) {
     tokio::task::spawn_blocking(move || {
         while !*shutdown_rx.borrow() {
-            let mut conn = match client.get_connection() {
+            let mut conn = match connector.get_connection() {
                 Ok(c) => c,
                 Err(e) => {
                     eprintln!(
-                        "Failed to connect to Redis for pubsub sync: {}. Retrying in 2s...",
+                        "Failed to connect to Redis ({}) for pubsub sync: {}. Retrying in 2s...",
+                        connector.describe(),
                         e
                     );
+                    let _ = connector.refresh_master();
                     std::thread::sleep(std::time::Duration::from_secs(2));
                     continue;
                 }
@@ -706,9 +1189,12 @@ pub fn spawn_redis_pubsub_task(
             let mut pubsub = conn.as_pubsub();
             if let Err(e) = pubsub.subscribe(PUBSUB_CHANNEL) {
                 eprintln!(
-                    "Failed to subscribe to {}: {}. Retrying in 2s...",
-                    PUBSUB_CHANNEL, e
+                    "Failed to subscribe to {} on {}: {}. Retrying in 2s...",
+                    PUBSUB_CHANNEL,
+                    connector.describe(),
+                    e
                 );
+                let _ = connector.refresh_master();
                 std::thread::sleep(std::time::Duration::from_secs(2));
                 continue;
             }
@@ -726,7 +1212,12 @@ pub fn spawn_redis_pubsub_task(
                         continue;
                     }
                     Err(e) => {
-                        eprintln!("Redis pubsub disconnected ({}). Reconnecting...", e);
+                        eprintln!(
+                            "Redis pubsub disconnected from {} ({}). Reconnecting...",
+                            connector.describe(),
+                            e
+                        );
+                        let _ = connector.refresh_master();
                         std::thread::sleep(std::time::Duration::from_secs(1));
                         break;
                     }

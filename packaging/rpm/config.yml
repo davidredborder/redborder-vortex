@@ -5,7 +5,12 @@ pipelines.yml: "/etc/redborder-vortex/pipelines.yml"
 ipc.socket: "/run/redborder-vortex/redborder-vortex.sock"
 plugins.dir: "/usr/share/redborder-vortex/plugins"
 
-# Redis L2 State Backend & Distributed Lock (port 26379 on redBorder NG)
+# Redis L2 State Backend & Distributed Lock
+# - HA clusters: discovers active master via Sentinel (port 26380 -> master on 26379)
+# - Single-node (no Sentinel): falls back automatically to redis.url (port 26379)
+redis.sentinel.nodes:
+  - "redis://redis.service:26380"
+redis.sentinel.master: "mymaster"
 redis.url: "redis://redis.service:26379"
 # redis.password: ""
 
