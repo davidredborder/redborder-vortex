@@ -1,0 +1,944 @@
+use redborder_vortex::config::daemon_config::RedisConnectionTarget;
+use redborder_vortex::state::{
+    spawn_redis_pubsub_task, ClusterBackend, RedisClusterBackend, RedisConnector, StateStore,
+    PUBSUB_CHANNEL,
+};
+use serde_json::{json, Map};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+#[derive(Clone)]
+enum MockRole {
+    Master { replicas: Vec<(String, u16, i64)> },
+    Replica { master_host: String, master_port: u16 },
+    Sentinel,
+}
+
+#[derive(Clone)]
+struct SentinelMasterInfo {
+    name: String,
+    ip: String,
+    port: u16,
+    flags: String,
+}
+
+#[derive(Default)]
+struct MockServerState {
+    role: Option<MockRole>,
+    expected_password: Option<String>,
+    sentinel_master: Option<SentinelMasterInfo>,
+    sentinel_fail_first_n: usize,
+    sentinel_queries: usize,
+    write_error: Option<String>,
+    pubsub_publish_on_subscribe: Option<String>,
+    kv: HashMap<String, String>,
+    hashes: HashMap<String, HashMap<String, String>>,
+    commands: Vec<Vec<String>>,
+}
+
+struct MockRedisServer {
+    port: u16,
+    state: Arc<Mutex<MockServerState>>,
+    readonly: Arc<AtomicBool>,
+    drop_on_write: Arc<AtomicBool>,
+    disconnect_subscribers: Arc<AtomicBool>,
+    subscriber_count: Arc<AtomicUsize>,
+    auth_count: Arc<AtomicUsize>,
+    shutdown: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl MockRedisServer {
+    fn start(role: MockRole, expected_password: Option<String>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock redis");
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+
+        let state = Arc::new(Mutex::new(MockServerState {
+            role: Some(role),
+            expected_password,
+            ..Default::default()
+        }));
+        let readonly = Arc::new(AtomicBool::new(false));
+        let drop_on_write = Arc::new(AtomicBool::new(false));
+        let disconnect_subscribers = Arc::new(AtomicBool::new(false));
+        let subscriber_count = Arc::new(AtomicUsize::new(0));
+        let auth_count = Arc::new(AtomicUsize::new(0));
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        let st = Arc::clone(&state);
+        let ro = Arc::clone(&readonly);
+        let dow = Arc::clone(&drop_on_write);
+        let ds = Arc::clone(&disconnect_subscribers);
+        let sc = Arc::clone(&subscriber_count);
+        let ac = Arc::clone(&auth_count);
+        let sd = Arc::clone(&shutdown);
+
+        let handle = thread::spawn(move || {
+            let mut client_handles = Vec::new();
+            while !sd.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let c_st = Arc::clone(&st);
+                        let c_ro = Arc::clone(&ro);
+                        let c_dow = Arc::clone(&dow);
+                        let c_ds = Arc::clone(&ds);
+                        let c_sc = Arc::clone(&sc);
+                        let c_ac = Arc::clone(&ac);
+                        let c_sd = Arc::clone(&sd);
+                        client_handles.push(thread::spawn(move || {
+                            handle_client(stream, c_st, c_ro, c_dow, c_ds, c_sc, c_ac, c_sd);
+                        }));
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for h in client_handles {
+                let _ = h.join();
+            }
+        });
+
+        Self {
+            port,
+            state,
+            readonly,
+            drop_on_write,
+            disconnect_subscribers,
+            subscriber_count,
+            auth_count,
+            shutdown,
+            handle: Some(handle),
+        }
+    }
+
+    fn set_sentinel_master(&self, name: &str, ip: &str, port: u16, flags: &str) {
+        let mut guard = self.state.lock().unwrap();
+        guard.sentinel_master = Some(SentinelMasterInfo {
+            name: name.to_string(),
+            ip: ip.to_string(),
+            port,
+            flags: flags.to_string(),
+        });
+    }
+
+    fn set_sentinel_fail_first_n(&self, n: usize) {
+        self.state.lock().unwrap().sentinel_fail_first_n = n;
+    }
+
+    fn set_role(&self, role: MockRole) {
+        self.state.lock().unwrap().role = Some(role);
+    }
+
+    fn set_readonly(&self, val: bool) {
+        self.readonly.store(val, Ordering::SeqCst);
+    }
+
+    fn set_write_error(&self, err: Option<&str>) {
+        self.state.lock().unwrap().write_error = err.map(|s| s.to_string());
+    }
+
+    fn set_drop_on_write(&self, val: bool) {
+        self.drop_on_write.store(val, Ordering::SeqCst);
+    }
+
+    fn set_disconnect_subscribers(&self, val: bool) {
+        self.disconnect_subscribers.store(val, Ordering::SeqCst);
+    }
+
+    fn set_pubsub_publish_on_subscribe(&self, payload: &str) {
+        self.state.lock().unwrap().pubsub_publish_on_subscribe = Some(payload.to_string());
+    }
+
+    fn subscriber_count(&self) -> usize {
+        self.subscriber_count.load(Ordering::SeqCst)
+    }
+
+    fn sentinel_query_count(&self) -> usize {
+        self.state.lock().unwrap().sentinel_queries
+    }
+
+    fn commands(&self) -> Vec<Vec<String>> {
+        self.state.lock().unwrap().commands.clone()
+    }
+
+    fn kv_get(&self, key: &str) -> Option<String> {
+        self.state.lock().unwrap().kv.get(key).cloned()
+    }
+
+    fn auth_count(&self) -> usize {
+        self.auth_count.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for MockRedisServer {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn read_resp_command(reader: &mut BufReader<TcpStream>, shutdown: &AtomicBool) -> Option<Vec<String>> {
+    loop {
+        if shutdown.load(Ordering::Relaxed) {
+            return None;
+        }
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) => return None,
+            Ok(_) => {
+                let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Some(count_str) = trimmed.strip_prefix('*') {
+                    let count: usize = count_str.parse().ok()?;
+                    let mut args = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        let mut len_line = String::new();
+                        reader.read_line(&mut len_line).ok()?;
+                        let len_str = len_line
+                            .trim_end_matches(&['\r', '\n'][..])
+                            .strip_prefix('$')?;
+                        let len: usize = len_str.parse().ok()?;
+                        let mut buf = vec![0u8; len + 2];
+                        reader.read_exact(&mut buf).ok()?;
+                        args.push(String::from_utf8_lossy(&buf[..len]).to_string());
+                    }
+                    return Some(args);
+                } else {
+                    // Inline command fallback
+                    return Some(trimmed.split_whitespace().map(|s| s.to_string()).collect());
+                }
+            }
+            Err(ref e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                continue;
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+fn resp_bulk(s: &str) -> String {
+    format!("${}\r\n{}\r\n", s.len(), s)
+}
+
+fn handle_client(
+    stream: TcpStream,
+    state: Arc<Mutex<MockServerState>>,
+    readonly: Arc<AtomicBool>,
+    drop_on_write: Arc<AtomicBool>,
+    disconnect_subscribers: Arc<AtomicBool>,
+    subscriber_count: Arc<AtomicUsize>,
+    auth_count: Arc<AtomicUsize>,
+    shutdown: Arc<AtomicBool>,
+) {
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+    let mut writer = match stream.try_clone() {
+        Ok(w) => w,
+        Err(_) => return,
+    };
+    let mut reader = BufReader::new(stream);
+    let mut authed = state.lock().unwrap().expected_password.is_none();
+
+    while let Some(args) = read_resp_command(&mut reader, &shutdown) {
+        if args.is_empty() {
+            continue;
+        }
+        let cmd = args[0].to_ascii_uppercase();
+        {
+            let mut guard = state.lock().unwrap();
+            guard.commands.push(args.clone());
+        }
+
+        if cmd == "AUTH" {
+            let expected = state.lock().unwrap().expected_password.clone();
+            let provided = if args.len() >= 3 {
+                args[2].as_str()
+            } else if args.len() == 2 {
+                args[1].as_str()
+            } else {
+                ""
+            };
+            let reply = match expected {
+                Some(ref pw) if pw == provided => {
+                    authed = true;
+                    auth_count.fetch_add(1, Ordering::SeqCst);
+                    "+OK\r\n"
+                }
+                None => {
+                    authed = true;
+                    auth_count.fetch_add(1, Ordering::SeqCst);
+                    "+OK\r\n"
+                }
+                Some(_) => "-WRONGPASS invalid username-password pair\r\n",
+            };
+            if writer.write_all(reply.as_bytes()).is_err() {
+                break;
+            }
+            continue;
+        }
+
+        if cmd == "CLIENT" {
+            if writer.write_all(b"+OK\r\n").is_err() {
+                break;
+            }
+            continue;
+        }
+
+        if !authed {
+            if writer
+                .write_all(b"-NOAUTH Authentication required.\r\n")
+                .is_err()
+            {
+                break;
+            }
+            continue;
+        }
+
+        let reply: String = match cmd.as_str() {
+            "PING" => "+PONG\r\n".to_string(),
+            "ROLE" => {
+                let role = state.lock().unwrap().role.clone();
+                match role {
+                    Some(MockRole::Master { replicas }) => {
+                        let mut out = format!("*3\r\n$6\r\nmaster\r\n:100\r\n*{}\r\n", replicas.len());
+                        for (ip, port, off) in replicas {
+                            let port_s = port.to_string();
+                            let off_s = off.to_string();
+                            out.push_str("*3\r\n");
+                            out.push_str(&resp_bulk(&ip));
+                            out.push_str(&resp_bulk(&port_s));
+                            out.push_str(&resp_bulk(&off_s));
+                        }
+                        out
+                    }
+                    Some(MockRole::Replica {
+                        master_host,
+                        master_port,
+                    }) => {
+                        format!(
+                            "*5\r\n$5\r\nslave\r\n{}:{}\r\n$9\r\nconnected\r\n:0\r\n",
+                            resp_bulk(&master_host),
+                            master_port
+                        )
+                    }
+                    Some(MockRole::Sentinel) => "*2\r\n$8\r\nsentinel\r\n*0\r\n".to_string(),
+                    None => "-ERR no role configured\r\n".to_string(),
+                }
+            }
+            "SENTINEL" => {
+                let sub = args.get(1).map(|s| s.to_ascii_uppercase()).unwrap_or_default();
+                if sub == "MASTERS" {
+                    let mut guard = state.lock().unwrap();
+                    guard.sentinel_queries += 1;
+                    if guard.sentinel_queries <= guard.sentinel_fail_first_n {
+                        "*0\r\n".to_string()
+                    } else if let Some(ref m) = guard.sentinel_master {
+                        let port_s = m.port.to_string();
+                        format!(
+                            "*1\r\n*8\r\n{}{}{}{}{}{}{}{}",
+                            resp_bulk("name"),
+                            resp_bulk(&m.name),
+                            resp_bulk("ip"),
+                            resp_bulk(&m.ip),
+                            resp_bulk("port"),
+                            resp_bulk(&port_s),
+                            resp_bulk("flags"),
+                            resp_bulk(&m.flags),
+                        )
+                    } else {
+                        "*0\r\n".to_string()
+                    }
+                } else {
+                    "-ERR unsupported sentinel subcommand\r\n".to_string()
+                }
+            }
+            "SET" => {
+                if drop_on_write.load(Ordering::SeqCst) {
+                    break;
+                }
+                if readonly.load(Ordering::SeqCst) {
+                    "-READONLY You can't write against a read only replica.\r\n".to_string()
+                } else {
+                    let mut guard = state.lock().unwrap();
+                    if let Some(ref custom_err) = guard.write_error {
+                        format!("-{}\r\n", custom_err)
+                    } else if args.len() >= 3 {
+                        guard.kv.insert(args[1].clone(), args[2].clone());
+                        "+OK\r\n".to_string()
+                    } else {
+                        "-ERR wrong number of arguments\r\n".to_string()
+                    }
+                }
+            }
+            "SETEX" => {
+                if readonly.load(Ordering::SeqCst) {
+                    "-READONLY You can't write against a read only replica.\r\n".to_string()
+                } else if args.len() >= 4 {
+                    state
+                        .lock()
+                        .unwrap()
+                        .kv
+                        .insert(args[1].clone(), args[3].clone());
+                    "+OK\r\n".to_string()
+                } else {
+                    "-ERR wrong number of arguments\r\n".to_string()
+                }
+            }
+            "GET" => {
+                if args.len() >= 2 {
+                    match state.lock().unwrap().kv.get(&args[1]) {
+                        Some(v) => resp_bulk(v),
+                        None => "$-1\r\n".to_string(),
+                    }
+                } else {
+                    "-ERR wrong number of arguments\r\n".to_string()
+                }
+            }
+            "HSET" => {
+                if readonly.load(Ordering::SeqCst) {
+                    "-READONLY You can't write against a read only replica.\r\n".to_string()
+                } else if args.len() >= 4 {
+                    state
+                        .lock()
+                        .unwrap()
+                        .hashes
+                        .entry(args[1].clone())
+                        .or_default()
+                        .insert(args[2].clone(), args[3].clone());
+                    ":1\r\n".to_string()
+                } else {
+                    "-ERR wrong number of arguments\r\n".to_string()
+                }
+            }
+            "HGET" => {
+                if args.len() >= 3 {
+                    match state
+                        .lock()
+                        .unwrap()
+                        .hashes
+                        .get(&args[1])
+                        .and_then(|h| h.get(&args[2]))
+                    {
+                        Some(v) => resp_bulk(v),
+                        None => "$-1\r\n".to_string(),
+                    }
+                } else {
+                    "-ERR wrong number of arguments\r\n".to_string()
+                }
+            }
+            "HGETALL" => {
+                if args.len() >= 2 {
+                    let guard = state.lock().unwrap();
+                    if let Some(h) = guard.hashes.get(&args[1]) {
+                        let mut out = format!("*{}\r\n", h.len() * 2);
+                        for (k, v) in h {
+                            out.push_str(&resp_bulk(k));
+                            out.push_str(&resp_bulk(v));
+                        }
+                        out
+                    } else {
+                        "*0\r\n".to_string()
+                    }
+                } else {
+                    "-ERR wrong number of arguments\r\n".to_string()
+                }
+            }
+            "PUBLISH" => {
+                if readonly.load(Ordering::SeqCst) {
+                    "-READONLY You can't write against a read only replica.\r\n".to_string()
+                } else {
+                    ":1\r\n".to_string()
+                }
+            }
+            "SUBSCRIBE" => {
+                let ch = args.get(1).map(String::as_str).unwrap_or("");
+                let sub_ack = format!("*3\r\n$9\r\nsubscribe\r\n{}:1\r\n", resp_bulk(ch));
+                if writer.write_all(sub_ack.as_bytes()).is_err() {
+                    break;
+                }
+                subscriber_count.fetch_add(1, Ordering::SeqCst);
+                let maybe_payload = state.lock().unwrap().pubsub_publish_on_subscribe.clone();
+                if let Some(payload) = maybe_payload {
+                    let msg = format!(
+                        "*3\r\n$7\r\nmessage\r\n{}{}",
+                        resp_bulk(ch),
+                        resp_bulk(&payload)
+                    );
+                    if writer.write_all(msg.as_bytes()).is_err() {
+                        break;
+                    }
+                }
+                while !shutdown.load(Ordering::Relaxed)
+                    && !disconnect_subscribers.load(Ordering::SeqCst)
+                {
+                    thread::sleep(Duration::from_millis(15));
+                }
+                break;
+            }
+            "QUIT" => {
+                let _ = writer.write_all(b"+OK\r\n");
+                break;
+            }
+            _ => format!("-ERR unknown command '{}'\r\n", cmd),
+        };
+
+        if writer.write_all(reply.as_bytes()).is_err() {
+            break;
+        }
+    }
+}
+
+fn unused_local_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    listener.local_addr().unwrap().port()
+}
+
+#[test]
+fn test_sentinel_master_discovery_and_auth() {
+    let master = MockRedisServer::start(
+        MockRole::Master { replicas: vec![] },
+        Some("masterpass".to_string()),
+    );
+    let sentinel = MockRedisServer::start(MockRole::Sentinel, Some("sentinelpass".to_string()));
+    sentinel.set_sentinel_master("mymaster", "127.0.0.1", master.port, "master");
+
+    let target = RedisConnectionTarget::Sentinel {
+        nodes: vec![format!("redis://127.0.0.1:{}", sentinel.port)],
+        master_name: "mymaster".to_string(),
+        password: Some("masterpass".to_string()),
+        sentinel_password: Some("sentinelpass".to_string()),
+        fallback_url: None,
+    };
+
+    let backend = RedisClusterBackend::from_target(&target).expect("should discover master via Sentinel");
+    assert!(backend.connector().is_sentinel());
+    let desc = backend.connector().describe();
+    assert!(
+        !desc.contains("sentinelpass"),
+        "describe() must redact injected sentinel_password: {}",
+        desc
+    );
+    assert!(
+        !desc.contains("masterpass"),
+        "describe() must redact master password: {}",
+        desc
+    );
+
+    backend
+        .set_raw_kv("hello", "world", None)
+        .expect("SET should succeed on discovered master");
+    assert_eq!(
+        backend.get_raw_kv("hello").expect("GET should succeed"),
+        Some("world".to_string())
+    );
+
+    let mut rec = Map::new();
+    rec.insert("k".to_string(), json!("v"));
+    backend
+        .hset_record("devices", "dev1", &rec)
+        .expect("HSET should succeed on discovered master");
+
+    assert!(sentinel.auth_count() >= 1, "Sentinel must authenticate");
+    assert!(master.auth_count() >= 1, "Master must authenticate");
+    assert_eq!(master.kv_get("hello").as_deref(), Some("world"));
+
+    // Verify no write commands were ever sent to Sentinel
+    let sentinel_cmds = sentinel.commands();
+    assert!(
+        sentinel_cmds.iter().any(|c| c[0].eq_ignore_ascii_case("SENTINEL")),
+        "Sentinel should receive SENTINEL MASTERS"
+    );
+    assert!(
+        !sentinel_cmds.iter().any(|c| {
+            let up = c[0].to_ascii_uppercase();
+            up == "SET" || up == "HSET" || up == "PUBLISH"
+        }),
+        "Sentinel must never receive data writes"
+    );
+
+    let master_cmds = master.commands();
+    assert!(master_cmds.iter().any(|c| c[0].eq_ignore_ascii_case("PING")));
+    assert!(master_cmds.iter().any(|c| c[0].eq_ignore_ascii_case("ROLE")));
+    assert!(master_cmds.iter().any(|c| c[0].eq_ignore_ascii_case("SET")));
+    assert!(master_cmds.iter().any(|c| c[0].eq_ignore_ascii_case("HSET")));
+}
+
+#[test]
+fn test_sentinel_node_failover() {
+    let dead_sentinel_port = unused_local_port();
+    let master = MockRedisServer::start(MockRole::Master { replicas: vec![] }, None);
+    let sentinel2 = MockRedisServer::start(MockRole::Sentinel, None);
+    sentinel2.set_sentinel_master("mymaster", "127.0.0.1", master.port, "master");
+
+    let target = RedisConnectionTarget::Sentinel {
+        nodes: vec![
+            format!("redis://127.0.0.1:{}", dead_sentinel_port),
+            format!("redis://127.0.0.1:{}", sentinel2.port),
+        ],
+        master_name: "mymaster".to_string(),
+        password: None,
+        sentinel_password: None,
+        fallback_url: None,
+    };
+
+    let backend = RedisClusterBackend::from_target(&target)
+        .expect("should fail over to second Sentinel node");
+    assert!(backend.connector().is_sentinel());
+    backend.set_raw_kv("failover_node", "ok", None).unwrap();
+    assert_eq!(master.kv_get("failover_node").as_deref(), Some("ok"));
+}
+
+#[test]
+fn test_master_failover_readonly_recovery_and_pool_flush() {
+    let master1 = MockRedisServer::start(MockRole::Master { replicas: vec![] }, None);
+    let master2 = MockRedisServer::start(MockRole::Master { replicas: vec![] }, None);
+    let sentinel = MockRedisServer::start(MockRole::Sentinel, None);
+    sentinel.set_sentinel_master("mymaster", "127.0.0.1", master1.port, "master");
+
+    let target = RedisConnectionTarget::Sentinel {
+        nodes: vec![format!("redis://127.0.0.1:{}", sentinel.port)],
+        master_name: "mymaster".to_string(),
+        password: None,
+        sentinel_password: None,
+        fallback_url: None,
+    };
+
+    let backend = RedisClusterBackend::from_target(&target).expect("connect via Sentinel");
+    backend.set_raw_kv("phase1", "m1", None).expect("write to master1");
+    assert_eq!(master1.kv_get("phase1").as_deref(), Some("m1"));
+
+    // Simulate failover: master1 demotes to READONLY, Sentinel promotes master2
+    master1.set_readonly(true);
+    sentinel.set_sentinel_master("mymaster", "127.0.0.1", master2.port, "master");
+
+    // Write hits stale pooled connection to master1 -> READONLY -> pool flush -> Sentinel re-query -> master2
+    backend
+        .set_raw_kv("phase2", "m2", None)
+        .expect("write should recover on master2 after READONLY");
+    assert_eq!(master2.kv_get("phase2").as_deref(), Some("m2"));
+    assert_eq!(backend.get_raw_kv("phase2").unwrap().as_deref(), Some("m2"));
+}
+
+#[test]
+fn test_single_node_auto_fallback_when_sentinel_unavailable() {
+    let dead_sentinel_port = unused_local_port();
+    let standalone = MockRedisServer::start(MockRole::Master { replicas: vec![] }, None);
+
+    let target = RedisConnectionTarget::Sentinel {
+        nodes: vec![format!("redis://127.0.0.1:{}", dead_sentinel_port)],
+        master_name: "mymaster".to_string(),
+        password: None,
+        sentinel_password: None,
+        fallback_url: Some(format!("redis://127.0.0.1:{}", standalone.port)),
+    };
+
+    let backend = RedisClusterBackend::from_target(&target)
+        .expect("single-node standalone master should allow auto-fallback");
+    assert!(
+        !backend.connector().is_sentinel(),
+        "fallback backend should operate in Standalone mode"
+    );
+    backend.set_raw_kv("standalone_key", "yes", None).unwrap();
+    assert_eq!(standalone.kv_get("standalone_key").as_deref(), Some("yes"));
+}
+
+#[test]
+fn test_cluster_replica_and_replicated_master_fallback_rejected() {
+    let dead_sentinel_port = unused_local_port();
+
+    // Case 1: Replica node must NOT be accepted as standalone fallback
+    let replica = MockRedisServer::start(
+        MockRole::Replica {
+            master_host: "10.0.2.2".to_string(),
+            master_port: 26379,
+        },
+        None,
+    );
+    let target_replica = RedisConnectionTarget::Sentinel {
+        nodes: vec![format!("redis://127.0.0.1:{}", dead_sentinel_port)],
+        master_name: "mymaster".to_string(),
+        password: None,
+        sentinel_password: None,
+        fallback_url: Some(format!("redis://127.0.0.1:{}", replica.port)),
+    };
+    assert!(
+        RedisClusterBackend::from_target(&target_replica).is_err(),
+        "fallback to a replica must be rejected"
+    );
+
+    // Case 2: Replicated master (replica_count > 0) must NOT be accepted as standalone fallback
+    let replicated_master = MockRedisServer::start(
+        MockRole::Master {
+            replicas: vec![("10.0.2.3".to_string(), 26379, 100)],
+        },
+        None,
+    );
+    let target_replicated = RedisConnectionTarget::Sentinel {
+        nodes: vec![format!("redis://127.0.0.1:{}", dead_sentinel_port)],
+        master_name: "mymaster".to_string(),
+        password: None,
+        sentinel_password: None,
+        fallback_url: Some(format!("redis://127.0.0.1:{}", replicated_master.port)),
+    };
+    assert!(
+        RedisClusterBackend::from_target(&target_replicated).is_err(),
+        "fallback to a replicated cluster master must be rejected when Sentinel is down"
+    );
+}
+
+#[test]
+fn test_standalone_url_role_redirect_and_failover() {
+    let master1 = MockRedisServer::start(
+        MockRole::Master { replicas: vec![] },
+        Some("pw123".to_string()),
+    );
+    let master2 = MockRedisServer::start(
+        MockRole::Master { replicas: vec![] },
+        Some("pw123".to_string()),
+    );
+    let replica = MockRedisServer::start(
+        MockRole::Replica {
+            master_host: "127.0.0.1".to_string(),
+            master_port: master1.port,
+        },
+        Some("pw123".to_string()),
+    );
+
+    let target = RedisConnectionTarget::Standalone {
+        url: format!("redis://:pw123@127.0.0.1:{}", replica.port),
+    };
+
+    let backend = RedisClusterBackend::from_target(&target)
+        .expect("Standalone URL pointing to replica should redirect to master");
+
+    backend.set_raw_kv("redir1", "on_m1", None).unwrap();
+    assert_eq!(master1.kv_get("redir1").as_deref(), Some("on_m1"));
+    assert_eq!(replica.kv_get("redir1"), None);
+
+    // Master1 demotes to READONLY; replica now points to master2
+    master1.set_readonly(true);
+    replica.set_role(MockRole::Replica {
+        master_host: "127.0.0.1".to_string(),
+        master_port: master2.port,
+    });
+
+    backend
+        .set_raw_kv("redir2", "on_m2", None)
+        .expect("Standalone failover should re-resolve original_url to new master");
+    assert_eq!(master2.kv_get("redir2").as_deref(), Some("on_m2"));
+}
+
+#[test]
+fn test_startup_retries_succeeds_after_transient_failures() {
+    let master = MockRedisServer::start(MockRole::Master { replicas: vec![] }, None);
+    let sentinel = MockRedisServer::start(MockRole::Sentinel, None);
+    sentinel.set_sentinel_master("mymaster", "127.0.0.1", master.port, "master");
+    // Fail the first 2 SENTINEL MASTERS queries to simulate startup convergence
+    sentinel.set_sentinel_fail_first_n(2);
+
+    let target = RedisConnectionTarget::Sentinel {
+        nodes: vec![format!("redis://127.0.0.1:{}", sentinel.port)],
+        master_name: "mymaster".to_string(),
+        password: None,
+        sentinel_password: None,
+        fallback_url: None,
+    };
+
+    let backend = RedisClusterBackend::from_target_with_retries(
+        &target,
+        5,
+        &[Duration::from_millis(20), Duration::from_millis(20)],
+    )
+    .expect("from_target_with_retries should succeed once Sentinel reports master");
+
+    backend.set_raw_kv("retry_ok", "1", None).unwrap();
+    assert_eq!(master.kv_get("retry_ok").as_deref(), Some("1"));
+}
+
+#[test]
+fn test_connector_describe_redacts_passwords() {
+    let standalone = RedisConnector::standalone("redis://:SuperSecretDataPw@127.0.0.1:26379")
+        .expect("build standalone connector");
+    let s_desc = standalone.describe();
+    assert!(
+        !s_desc.contains("SuperSecretDataPw"),
+        "Standalone describe() leaked password: {}",
+        s_desc
+    );
+    assert!(s_desc.contains("127.0.0.1:26379"));
+
+    let sentinel = RedisConnector::sentinel(
+        &["redis://:SuperSecretSentinelPw@127.0.0.1:26380".to_string()],
+        "mymaster",
+        Some("SuperSecretDataPw".to_string()),
+    )
+    .expect("build sentinel connector");
+    let sent_desc = sentinel.describe();
+    assert!(
+        !sent_desc.contains("SuperSecretSentinelPw"),
+        "Sentinel describe() leaked sentinel password: {}",
+        sent_desc
+    );
+    assert!(
+        !sent_desc.contains("SuperSecretDataPw"),
+        "Sentinel describe() leaked data password: {}",
+        sent_desc
+    );
+    assert!(sent_desc.contains("mymaster"));
+    assert!(sent_desc.contains("127.0.0.1:26380"));
+}
+
+#[test]
+fn test_non_failover_error_is_not_retried() {
+    let master = MockRedisServer::start(MockRole::Master { replicas: vec![] }, None);
+    let sentinel = MockRedisServer::start(MockRole::Sentinel, None);
+    sentinel.set_sentinel_master("mymaster", "127.0.0.1", master.port, "master");
+
+    let target = RedisConnectionTarget::Sentinel {
+        nodes: vec![format!("redis://127.0.0.1:{}", sentinel.port)],
+        master_name: "mymaster".to_string(),
+        password: None,
+        sentinel_password: None,
+        fallback_url: None,
+    };
+
+    let backend = RedisClusterBackend::from_target(&target).expect("connect via Sentinel");
+    let queries_before = sentinel.sentinel_query_count();
+
+    master.set_write_error(Some(
+        "WRONGTYPE Operation against a key holding the wrong kind of value",
+    ));
+    let res = backend.set_raw_kv("bad_key", "val", None);
+    assert!(res.is_err(), "WRONGTYPE must return Err");
+
+    let set_calls = master
+        .commands()
+        .iter()
+        .filter(|c| c[0].eq_ignore_ascii_case("SET"))
+        .count();
+    assert_eq!(
+        set_calls, 1,
+        "Non-failover WRONGTYPE error must not be retried"
+    );
+    assert_eq!(
+        sentinel.sentinel_query_count(),
+        queries_before,
+        "Non-failover error must not re-query Sentinel"
+    );
+}
+
+#[test]
+fn test_dropped_tcp_connection_triggers_pool_flush_and_failover() {
+    let master1 = MockRedisServer::start(MockRole::Master { replicas: vec![] }, None);
+    let master2 = MockRedisServer::start(MockRole::Master { replicas: vec![] }, None);
+    let sentinel = MockRedisServer::start(MockRole::Sentinel, None);
+    sentinel.set_sentinel_master("mymaster", "127.0.0.1", master1.port, "master");
+
+    let target = RedisConnectionTarget::Sentinel {
+        nodes: vec![format!("redis://127.0.0.1:{}", sentinel.port)],
+        master_name: "mymaster".to_string(),
+        password: None,
+        sentinel_password: None,
+        fallback_url: None,
+    };
+
+    let backend = RedisClusterBackend::from_target(&target).expect("connect via Sentinel");
+    backend.set_raw_kv("warm", "1", None).expect("warm pooled conn on master1");
+    assert_eq!(master1.kv_get("warm").as_deref(), Some("1"));
+
+    // master1 drops TCP socket on write; Sentinel promotes master2
+    master1.set_drop_on_write(true);
+    sentinel.set_sentinel_master("mymaster", "127.0.0.1", master2.port, "master");
+
+    backend
+        .set_raw_kv("after_drop", "2", None)
+        .expect("dropped TCP connection should flush pool, re-query Sentinel, and succeed on master2");
+    assert_eq!(master2.kv_get("after_drop").as_deref(), Some("2"));
+}
+
+#[tokio::test]
+async fn test_pubsub_task_reconnects_to_new_master_via_sentinel() {
+    let master1 = MockRedisServer::start(MockRole::Master { replicas: vec![] }, None);
+    let master2 = MockRedisServer::start(MockRole::Master { replicas: vec![] }, None);
+    let sentinel = MockRedisServer::start(MockRole::Sentinel, None);
+    sentinel.set_sentinel_master("mymaster", "127.0.0.1", master1.port, "master");
+
+    let payload = json!({
+        "op": "hset",
+        "store": "devices",
+        "key": "dev_pubsub",
+        "data": { "host": "ap-1" }
+    })
+    .to_string();
+    master2.set_pubsub_publish_on_subscribe(&payload);
+
+    let target = RedisConnectionTarget::Sentinel {
+        nodes: vec![format!("redis://127.0.0.1:{}", sentinel.port)],
+        master_name: "mymaster".to_string(),
+        password: None,
+        sentinel_password: None,
+        fallback_url: None,
+    };
+    let backend = RedisClusterBackend::from_target(&target).expect("connect via Sentinel");
+    let connector = backend.connector();
+    let state = Arc::new(StateStore::new_standalone());
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+    spawn_redis_pubsub_task(connector, Arc::clone(&state), shutdown_rx);
+
+    // Wait for initial SUBSCRIBE on master1
+    let start = Instant::now();
+    while master1.subscriber_count() == 0 {
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "Timed out waiting for pubsub task to subscribe to master1"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Switch Sentinel to master2 and disconnect master1's subscriber
+    sentinel.set_sentinel_master("mymaster", "127.0.0.1", master2.port, "master");
+    master1.set_disconnect_subscribers(true);
+
+    // Wait for pubsub task to reconnect to master2 and deliver message into StateStore
+    let reconnect_start = Instant::now();
+    loop {
+        if master2.subscriber_count() >= 1 && state.get_record("devices", "dev_pubsub").is_some() {
+            break;
+        }
+        assert!(
+            reconnect_start.elapsed() < Duration::from_secs(5),
+            "Timed out waiting for pubsub task to reconnect to master2 (sub_count={})",
+            master2.subscriber_count()
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let rec = state
+        .get_record("devices", "dev_pubsub")
+        .expect("pubsub message from new master should populate StateStore");
+    assert_eq!(rec.get("host"), Some(&json!("ap-1")));
+    assert!(master2
+        .commands()
+        .iter()
+        .any(|c| c[0].eq_ignore_ascii_case("SUBSCRIBE") && c.get(1).map(String::as_str) == Some(PUBSUB_CHANNEL)));
+
+    // Clean shutdown
+    let _ = shutdown_tx.send(true);
+    master2.set_disconnect_subscribers(true);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+}

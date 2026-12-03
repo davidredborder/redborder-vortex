@@ -4,8 +4,8 @@ pub mod store_manager;
 
 pub use postgres_sync::{spawn_postgres_sync_task, PostgresSyncConfig};
 pub use redis_backend::{
-    process_pubsub_payload, spawn_redis_pubsub_task, ClusterBackend, InMemoryClusterBackend,
-    RedisClusterBackend, PUBSUB_CHANNEL,
+    process_pubsub_payload, query_redis_role, spawn_redis_pubsub_task, ClusterBackend,
+    InMemoryClusterBackend, RedisClusterBackend, RedisConnector, RedisRole, PUBSUB_CHANNEL,
 };
 pub use store_manager::StateStore;
 
