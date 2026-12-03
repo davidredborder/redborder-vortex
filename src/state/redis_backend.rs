@@ -3,8 +3,12 @@ use dashmap::DashMap;
 use redis::{Commands, FromRedisValue};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+const REDIS_IO_TIMEOUT: Duration = Duration::from_secs(2);
+const FAILOVER_COOLDOWN: Duration = Duration::from_millis(500);
 
 pub const PUBSUB_CHANNEL: &str = "rb:pubsub:updates";
 
@@ -176,14 +180,26 @@ fn normalize_sentinel_nodes(nodes: &[String], sentinel_password: Option<&str>) -
         .collect()
 }
 
+fn apply_conn_timeouts(conn: &redis::Connection) {
+    let _ = conn.set_read_timeout(Some(REDIS_IO_TIMEOUT));
+    let _ = conn.set_write_timeout(Some(REDIS_IO_TIMEOUT));
+}
+
 fn is_failover_error(err: &redis::RedisError) -> bool {
-    if matches!(err.kind(), redis::ErrorKind::ReadOnly) {
+    if matches!(
+        err.kind(),
+        redis::ErrorKind::ReadOnly
+            | redis::ErrorKind::BusyLoadingError
+            | redis::ErrorKind::MasterDown
+            | redis::ErrorKind::TryAgain
+    ) {
         return true;
     }
     if err.is_io_error() || err.is_connection_dropped() {
         return true;
     }
-    err.to_string().to_ascii_uppercase().contains("READONLY")
+    let upper = err.to_string().to_ascii_uppercase();
+    upper.contains("READONLY") || upper.contains("LOADING") || upper.contains("MASTERDOWN")
 }
 
 pub enum RedisConnector {
@@ -244,7 +260,7 @@ impl RedisConnector {
     }
 
     pub fn get_connection(&self) -> anyhow::Result<redis::Connection> {
-        match self {
+        let conn = match self {
             Self::Standalone { active_client, .. } => {
                 let client = {
                     let guard = active_client
@@ -252,15 +268,17 @@ impl RedisConnector {
                         .map_err(|e| anyhow::anyhow!("Redis client mutex poisoned: {}", e))?;
                     guard.clone()
                 };
-                Ok(client.get_connection()?)
+                client.get_connection_with_timeout(REDIS_IO_TIMEOUT)?
             }
             Self::Sentinel { client, .. } => {
                 let mut guard = client
                     .lock()
                     .map_err(|e| anyhow::anyhow!("Redis sentinel mutex poisoned: {}", e))?;
-                Ok(guard.get_connection()?)
+                guard.get_connection()?
             }
-        }
+        };
+        apply_conn_timeouts(&conn);
+        Ok(conn)
     }
 
     fn set_standalone_client(&self, new_client: redis::Client) -> anyhow::Result<()> {
@@ -281,7 +299,8 @@ impl RedisConnector {
                 ..
             } => {
                 let orig_client = redis::Client::open(original_url.as_str())?;
-                let mut conn = orig_client.get_connection()?;
+                let mut conn = orig_client.get_connection_with_timeout(REDIS_IO_TIMEOUT)?;
+                apply_conn_timeouts(&conn);
                 let () = redis::cmd("PING").query(&mut conn)?;
                 match query_redis_role(&mut conn)? {
                     RedisRole::Master { .. } => {
@@ -298,7 +317,9 @@ impl RedisConnector {
                         let redirected_url =
                             rewrite_redis_url_host_port(original_url, &master_host, master_port)?;
                         let master_client = redis::Client::open(redirected_url.as_str())?;
-                        let mut master_conn = master_client.get_connection()?;
+                        let mut master_conn =
+                            master_client.get_connection_with_timeout(REDIS_IO_TIMEOUT)?;
+                        apply_conn_timeouts(&master_conn);
                         let () = redis::cmd("PING").query(&mut master_conn)?;
                         match query_redis_role(&mut master_conn)? {
                             RedisRole::Master { .. } => {
@@ -388,9 +409,25 @@ impl RedisConnectionPool {
 pub struct RedisClusterBackend {
     connector: Arc<RedisConnector>,
     pool: RedisConnectionPool,
+    created_at: Instant,
+    failover_cooldown_until_ms: AtomicU64,
 }
 
 impl RedisClusterBackend {
+    fn from_connector_and_conn(connector: Arc<RedisConnector>, conn: redis::Connection) -> Self {
+        let pool = RedisConnectionPool::new(Arc::clone(&connector), 32);
+        pool.release(conn);
+        Self {
+            connector,
+            pool,
+            created_at: Instant::now(),
+            failover_cooldown_until_ms: AtomicU64::new(0),
+        }
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        self.created_at.elapsed().as_millis() as u64
+    }
     pub fn new(redis_url: &str) -> anyhow::Result<Self> {
         Self::from_target(&RedisConnectionTarget::Standalone {
             url: redis_url.to_string(),
@@ -430,9 +467,7 @@ impl RedisClusterBackend {
                                         sentinel_err,
                                         redact_redis_url(url)
                                     );
-                                    let pool = RedisConnectionPool::new(Arc::clone(&connector), 32);
-                                    pool.release(conn);
-                                    Ok(Self { connector, pool })
+                                    Ok(Self::from_connector_and_conn(connector, conn))
                                 }
                                 RedisRole::Master { replica_count } => {
                                     anyhow::bail!(
@@ -503,11 +538,7 @@ impl RedisClusterBackend {
         let mut conn = connector.get_connection()?;
         let () = redis::cmd("PING").query(&mut conn)?;
         match query_redis_role(&mut conn)? {
-            RedisRole::Master { .. } => {
-                let pool = RedisConnectionPool::new(Arc::clone(&connector), 32);
-                pool.release(conn);
-                Ok(Self { connector, pool })
-            }
+            RedisRole::Master { .. } => Ok(Self::from_connector_and_conn(connector, conn)),
             RedisRole::Replica {
                 master_host,
                 master_port,
@@ -516,14 +547,14 @@ impl RedisClusterBackend {
                 let redirected_url =
                     rewrite_redis_url_host_port(url, &master_host, master_port)?;
                 let master_client = redis::Client::open(redirected_url.as_str())?;
-                let mut master_conn = master_client.get_connection()?;
+                let mut master_conn =
+                    master_client.get_connection_with_timeout(REDIS_IO_TIMEOUT)?;
+                apply_conn_timeouts(&master_conn);
                 let () = redis::cmd("PING").query(&mut master_conn)?;
                 match query_redis_role(&mut master_conn)? {
                     RedisRole::Master { .. } => {
                         connector.set_standalone_client(master_client)?;
-                        let pool = RedisConnectionPool::new(Arc::clone(&connector), 32);
-                        pool.release(master_conn);
-                        Ok(Self { connector, pool })
+                        Ok(Self::from_connector_and_conn(connector, master_conn))
                     }
                     other => anyhow::bail!(
                         "Redirected Redis node {} is not master (role: {:?})",
@@ -549,11 +580,7 @@ impl RedisClusterBackend {
         let mut conn = connector.get_connection()?;
         let () = redis::cmd("PING").query(&mut conn)?;
         match query_redis_role(&mut conn)? {
-            RedisRole::Master { .. } => {
-                let pool = RedisConnectionPool::new(Arc::clone(&connector), 32);
-                pool.release(conn);
-                Ok(Self { connector, pool })
-            }
+            RedisRole::Master { .. } => Ok(Self::from_connector_and_conn(connector, conn)),
             other => anyhow::bail!(
                 "Redis Sentinel '{}' resolved non-master node (role: {:?})",
                 master_name,
@@ -573,9 +600,35 @@ impl RedisClusterBackend {
         const RETRY_BACKOFFS: [Duration; 2] =
             [Duration::from_millis(50), Duration::from_millis(200)];
 
+        let now_ms = self.elapsed_ms();
+        let cooldown_until = self.failover_cooldown_until_ms.load(Ordering::Acquire);
+        if cooldown_until > 0 {
+            if now_ms < cooldown_until {
+                anyhow::bail!("Redis backend temporarily in failover cooldown");
+            }
+            // Cooldown expired: elect a single probe thread via CAS so concurrent workers
+            // don't stampede the Sentinel mutex while failover is still in progress.
+            let next_until = now_ms
+                .saturating_add(FAILOVER_COOLDOWN.as_millis() as u64)
+                .max(1);
+            if self
+                .failover_cooldown_until_ms
+                .compare_exchange(
+                    cooldown_until,
+                    next_until,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                )
+                .is_err()
+            {
+                anyhow::bail!("Redis backend temporarily in failover cooldown");
+            }
+        }
+
         let mut last_err: anyhow::Error = match self.pool.acquire() {
             Ok(mut conn) => match f(&mut conn) {
                 Ok(val) => {
+                    self.failover_cooldown_until_ms.store(0, Ordering::Release);
                     self.pool.release(conn);
                     return Ok(val);
                 }
@@ -584,7 +637,9 @@ impl RedisClusterBackend {
                     e.into()
                 }
                 Err(e) => {
-                    // Non-failover error; drop potentially dirty connection without retrying
+                    // Non-failover server error means Redis is reachable; clear probe cooldown
+                    // and drop potentially dirty connection without retrying.
+                    self.failover_cooldown_until_ms.store(0, Ordering::Release);
                     return Err(e.into());
                 }
             },
@@ -599,6 +654,7 @@ impl RedisClusterBackend {
             match self.connector.get_connection() {
                 Ok(mut fresh_conn) => match f(&mut fresh_conn) {
                     Ok(val) => {
+                        self.failover_cooldown_until_ms.store(0, Ordering::Release);
                         self.pool.release(fresh_conn);
                         return Ok(val);
                     }
@@ -607,13 +663,25 @@ impl RedisClusterBackend {
                         self.pool.clear();
                         last_err = e.into();
                     }
-                    Err(e) => return Err(e.into()),
+                    Err(e) => {
+                        self.failover_cooldown_until_ms.store(0, Ordering::Release);
+                        return Err(e.into());
+                    }
                 },
                 Err(e) => {
                     last_err = e;
                 }
             }
         }
+
+        // Enter short cooldown so concurrent hot-path workers degrade fast to L1
+        // instead of stalling behind repeated Sentinel retries while failover finishes.
+        let until_ms = self
+            .elapsed_ms()
+            .saturating_add(FAILOVER_COOLDOWN.as_millis() as u64)
+            .max(1);
+        self.failover_cooldown_until_ms
+            .store(until_ms, Ordering::Release);
 
         Err(last_err)
     }

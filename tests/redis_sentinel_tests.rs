@@ -1,7 +1,10 @@
 use redborder_vortex::config::daemon_config::RedisConnectionTarget;
+use redborder_vortex::event::Event;
+use redborder_vortex::filters::redborder::NetflowEnrichFilter;
+use redborder_vortex::filters::Filter;
 use redborder_vortex::state::{
     spawn_redis_pubsub_task, ClusterBackend, RedisClusterBackend, RedisConnector, StateStore,
-    PUBSUB_CHANNEL,
+    COUNTER_STORE, PUBSUB_CHANNEL, RADIUS_STORE, SENSOR_PSQL_STORE,
 };
 use serde_json::{json, Map};
 use std::collections::HashMap;
@@ -143,6 +146,30 @@ impl MockRedisServer {
 
     fn set_write_error(&self, err: Option<&str>) {
         self.state.lock().unwrap().write_error = err.map(|s| s.to_string());
+    }
+
+    fn clear_sentinel_master(&self) {
+        self.state.lock().unwrap().sentinel_master = None;
+    }
+
+    fn set_hash_field(&self, key: &str, field: &str, val: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .hashes
+            .entry(key.to_string())
+            .or_default()
+            .insert(field.to_string(), val.to_string());
+    }
+
+    fn get_hash_field(&self, key: &str, field: &str) -> Option<String> {
+        self.state
+            .lock()
+            .unwrap()
+            .hashes
+            .get(key)
+            .and_then(|h| h.get(field))
+            .cloned()
     }
 
     fn set_drop_on_write(&self, val: bool) {
@@ -409,19 +436,65 @@ fn handle_client(
                 }
             }
             "HSET" => {
+                if drop_on_write.load(Ordering::SeqCst) {
+                    break;
+                }
                 if readonly.load(Ordering::SeqCst) {
                     "-READONLY You can't write against a read only replica.\r\n".to_string()
-                } else if args.len() >= 4 {
-                    state
-                        .lock()
-                        .unwrap()
-                        .hashes
-                        .entry(args[1].clone())
-                        .or_default()
-                        .insert(args[2].clone(), args[3].clone());
-                    ":1\r\n".to_string()
                 } else {
-                    "-ERR wrong number of arguments\r\n".to_string()
+                    let mut guard = state.lock().unwrap();
+                    if let Some(ref custom_err) = guard.write_error {
+                        format!("-{}\r\n", custom_err)
+                    } else if args.len() >= 4 {
+                        guard
+                            .hashes
+                            .entry(args[1].clone())
+                            .or_default()
+                            .insert(args[2].clone(), args[3].clone());
+                        ":1\r\n".to_string()
+                    } else {
+                        "-ERR wrong number of arguments\r\n".to_string()
+                    }
+                }
+            }
+            "HINCRBY" => {
+                if drop_on_write.load(Ordering::SeqCst) {
+                    break;
+                }
+                if readonly.load(Ordering::SeqCst) {
+                    "-READONLY You can't write against a read only replica.\r\n".to_string()
+                } else {
+                    let mut guard = state.lock().unwrap();
+                    if let Some(ref custom_err) = guard.write_error {
+                        format!("-{}\r\n", custom_err)
+                    } else if args.len() >= 4 {
+                        let delta: i64 = args[3].parse().unwrap_or(0);
+                        let h = guard.hashes.entry(args[1].clone()).or_default();
+                        let cur: i64 = h
+                            .get(&args[2])
+                            .and_then(|v| v.parse().ok())
+                            .unwrap_or(0);
+                        let next = cur + delta;
+                        h.insert(args[2].clone(), next.to_string());
+                        format!(":{}\r\n", next)
+                    } else {
+                        "-ERR wrong number of arguments\r\n".to_string()
+                    }
+                }
+            }
+            "MULTI" => "+OK\r\n".to_string(),
+            "EXEC" => {
+                if readonly.load(Ordering::SeqCst) {
+                    "-READONLY You can't write against a read only replica.\r\n".to_string()
+                } else {
+                    "*2\r\n:1\r\n:1\r\n".to_string()
+                }
+            }
+            "ZADD" => {
+                if readonly.load(Ordering::SeqCst) {
+                    "-READONLY You can't write against a read only replica.\r\n".to_string()
+                } else {
+                    ":1\r\n".to_string()
                 }
             }
             "HGET" => {
@@ -941,4 +1014,245 @@ async fn test_pubsub_task_reconnects_to_new_master_via_sentinel() {
     let _ = shutdown_tx.send(true);
     master2.set_disconnect_subscribers(true);
     tokio::time::sleep(Duration::from_millis(100)).await;
+}
+
+#[test]
+fn test_netflow_enrich_zero_flow_drops_and_exact_counter_during_master_swap() {
+    let master1 = MockRedisServer::start(MockRole::Master { replicas: vec![] }, None);
+    let master2 = MockRedisServer::start(MockRole::Master { replicas: vec![] }, None);
+    let sentinel = MockRedisServer::start(MockRole::Sentinel, None);
+    sentinel.set_sentinel_master("mymaster", "127.0.0.1", master1.port, "master");
+
+    let target = RedisConnectionTarget::Sentinel {
+        nodes: vec![format!("redis://127.0.0.1:{}", sentinel.port)],
+        master_name: "mymaster".to_string(),
+        password: None,
+        sentinel_password: None,
+        fallback_url: None,
+    };
+
+    let backend = Arc::new(RedisClusterBackend::from_target(&target).expect("connect via Sentinel"));
+    let state = StateStore::with_backend(backend);
+
+    // Seed L1 enrichment record (proves enrichment remains 100% active during failover)
+    let mut sensor_rec = Map::new();
+    sensor_rec.insert("sensor_name".to_string(), json!("FlowSensor-A"));
+    sensor_rec.insert("namespace_uuid".to_string(), json!("ns-1"));
+    state.put_record_local(SENSOR_PSQL_STORE, "sensor-1", sensor_rec);
+
+    let filter = NetflowEnrichFilter::new(true);
+
+    // 1. Pre-failover flow splitting into 3 slices (1000..1125 crosses 1020 and 1080)
+    let mut ev0 = Map::new();
+    ev0.insert("sensor_uuid".to_string(), json!("sensor-1"));
+    ev0.insert("namespace_uuid".to_string(), json!("ns-1"));
+    ev0.insert("first_switched".to_string(), json!(1000));
+    ev0.insert("timestamp".to_string(), json!(1125));
+    ev0.insert("bytes".to_string(), json!(300));
+    let out0 = filter
+        .process(Event::from_map(ev0), &state)
+        .expect("pre-failover flow should succeed");
+    assert_eq!(out0.len(), 3);
+    assert_eq!(out0[0].get_str("sensor_name").as_deref(), Some("FlowSensor-A"));
+    assert_eq!(
+        master1.get_hash_field("rb:counters:counterStore", "rb_flow").as_deref(),
+        Some("3")
+    );
+
+    // Replicate initial state to master2 before swap
+    master2.set_hash_field("rb:counters:counterStore", "rb_flow", "3");
+    master2.set_hash_field("rb:counters:counterStore", "rb_flow_ns-1", "3");
+
+    // 2. Simulate active Sentinel promotion window (>250ms): master1 is READONLY and Sentinel has no master yet
+    master1.set_readonly(true);
+    sentinel.clear_sentinel_master();
+
+    // First flow triggers failover retries + enters cooldown; subsequent flows fast-fail to L1 without stalling
+    let mut burst_elapsed = Duration::ZERO;
+    for i in 0..5 {
+        let mut ev = Map::new();
+        ev.insert("sensor_uuid".to_string(), json!("sensor-1"));
+        ev.insert("namespace_uuid".to_string(), json!("ns-1"));
+        ev.insert("timestamp".to_string(), json!(2000 + i));
+        ev.insert("bytes".to_string(), json!(100));
+
+        let t0 = Instant::now();
+        let out = filter
+            .process(Event::from_map(ev), &state)
+            .expect("flow MUST NOT be dropped while Redis master is swapping");
+        if i > 0 {
+            burst_elapsed += t0.elapsed();
+        }
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            out[0].get_str("sensor_name").as_deref(),
+            Some("FlowSensor-A"),
+            "L1 enrichment must keep working during master swap"
+        );
+    }
+
+    // Cooldown must prevent flows 2..5 from each stalling 250ms (total should be well under 150ms)
+    assert!(
+        burst_elapsed < Duration::from_millis(150),
+        "Failover cooldown should prevent hot-path stalls (flows 2..5 took {:?})",
+        burst_elapsed
+    );
+    assert_eq!(state.get_counter(COUNTER_STORE, "rb_flow"), 8);
+    assert_eq!(state.get_counter(COUNTER_STORE, "rb_flow_ns-1"), 8);
+
+    // 3. Sentinel finishes promoting master2; wait past 500ms cooldown and send 1 more flow
+    sentinel.set_sentinel_master("mymaster", "127.0.0.1", master2.port, "master");
+    thread::sleep(Duration::from_millis(550));
+
+    let mut ev_after = Map::new();
+    ev_after.insert("sensor_uuid".to_string(), json!("sensor-1"));
+    ev_after.insert("namespace_uuid".to_string(), json!("ns-1"));
+    ev_after.insert("timestamp".to_string(), json!(3000));
+    ev_after.insert("bytes".to_string(), json!(100));
+    let out_after = filter
+        .process(Event::from_map(ev_after), &state)
+        .expect("post-failover flow should succeed");
+    assert_eq!(out_after.len(), 1);
+
+    // Pending 5 deltas + 1 new flow must be flushed to master2 (3 + 5 + 1 = 9)
+    assert_eq!(
+        master2.get_hash_field("rb:counters:counterStore", "rb_flow").as_deref(),
+        Some("9"),
+        "All buffered counter deltas must flush to the new master"
+    );
+    assert_eq!(
+        master2.get_hash_field("rb:counters:counterStore", "rb_flow_ns-1").as_deref(),
+        Some("9")
+    );
+    assert_eq!(state.get_counter(COUNTER_STORE, "rb_flow"), 9);
+}
+
+#[test]
+fn test_put_record_with_ttl_preserves_l1_during_failover() {
+    let master1 = MockRedisServer::start(MockRole::Master { replicas: vec![] }, None);
+    let sentinel = MockRedisServer::start(MockRole::Sentinel, None);
+    sentinel.set_sentinel_master("mymaster", "127.0.0.1", master1.port, "master");
+
+    let target = RedisConnectionTarget::Sentinel {
+        nodes: vec![format!("redis://127.0.0.1:{}", sentinel.port)],
+        master_name: "mymaster".to_string(),
+        password: None,
+        sentinel_password: None,
+        fallback_url: None,
+    };
+
+    let backend = Arc::new(RedisClusterBackend::from_target(&target).expect("connect via Sentinel"));
+    let state = StateStore::with_backend(backend);
+
+    // Simulate active failover outage
+    master1.set_readonly(true);
+    sentinel.clear_sentinel_master();
+
+    let mut rec = Map::new();
+    rec.insert("client_id".to_string(), json!("alice"));
+    state
+        .put_record_with_ttl(RADIUS_STORE, "mac1ns1", rec, Some(3600))
+        .expect("put_record_with_ttl should degrade gracefully to L1 during failover");
+
+    let stored = state
+        .get_record(RADIUS_STORE, "mac1ns1")
+        .expect("L1 record must be present even when Redis L2 write fails");
+    assert_eq!(stored.get("client_id"), Some(&json!("alice")));
+}
+
+#[test]
+fn test_loading_and_masterdown_errors_trigger_failover_retry() {
+    for err_msg in [
+        "LOADING Redis is loading the dataset in memory",
+        "MASTERDOWN Link with MASTER is down and replica-serve-stale-data is set to 'no'.",
+    ] {
+        let master1 = MockRedisServer::start(MockRole::Master { replicas: vec![] }, None);
+        let master2 = MockRedisServer::start(MockRole::Master { replicas: vec![] }, None);
+        let sentinel = MockRedisServer::start(MockRole::Sentinel, None);
+        sentinel.set_sentinel_master("mymaster", "127.0.0.1", master1.port, "master");
+
+        let target = RedisConnectionTarget::Sentinel {
+            nodes: vec![format!("redis://127.0.0.1:{}", sentinel.port)],
+            master_name: "mymaster".to_string(),
+            password: None,
+            sentinel_password: None,
+            fallback_url: None,
+        };
+
+        let backend = RedisClusterBackend::from_target(&target).expect("connect via Sentinel");
+        backend.set_raw_kv("warm", "1", None).expect("warm master1");
+
+        master1.set_write_error(Some(err_msg));
+        sentinel.set_sentinel_master("mymaster", "127.0.0.1", master2.port, "master");
+
+        backend
+            .set_raw_kv("recovered", "ok", None)
+            .unwrap_or_else(|e| panic!("Expected failover recovery for '{}', got: {}", err_msg, e));
+        assert_eq!(master2.kv_get("recovered").as_deref(), Some("ok"));
+    }
+}
+
+#[test]
+fn test_failover_cooldown_single_probe_prevents_thundering_herd() {
+    let master1 = MockRedisServer::start(MockRole::Master { replicas: vec![] }, None);
+    let sentinel = MockRedisServer::start(MockRole::Sentinel, None);
+    sentinel.set_sentinel_master("mymaster", "127.0.0.1", master1.port, "master");
+
+    let target = RedisConnectionTarget::Sentinel {
+        nodes: vec![format!("redis://127.0.0.1:{}", sentinel.port)],
+        master_name: "mymaster".to_string(),
+        password: None,
+        sentinel_password: None,
+        fallback_url: None,
+    };
+
+    let backend = Arc::new(RedisClusterBackend::from_target(&target).expect("connect via Sentinel"));
+    let state = Arc::new(StateStore::with_backend(backend));
+
+    // Enter failover outage and trigger initial cooldown
+    master1.set_readonly(true);
+    sentinel.clear_sentinel_master();
+    let _ = state.increment_counter(COUNTER_STORE, "rb_flow", 1).unwrap();
+
+    // Wait past 500ms cooldown so the next concurrent wave tests CAS single-probe election
+    thread::sleep(Duration::from_millis(550));
+    let queries_before = sentinel.sentinel_query_count();
+
+    let barrier = Arc::new(std::sync::Barrier::new(8));
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let st = Arc::clone(&state);
+        let b = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            b.wait();
+            let t0 = Instant::now();
+            let res = st.increment_counter(COUNTER_STORE, "rb_flow", 1);
+            assert!(res.is_ok(), "worker must not fail during failover");
+            t0.elapsed()
+        }));
+    }
+
+    let mut durations: Vec<Duration> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    durations.sort();
+
+    // 7 of 8 workers must fast-fail to L1 without sleeping in the 250ms retry loop
+    let fast_workers = durations
+        .iter()
+        .filter(|d| **d < Duration::from_millis(100))
+        .count();
+    assert!(
+        fast_workers >= 7,
+        "Expected >=7 concurrent workers to fast-fail to L1 while 1 probes, got {} (durations: {:?})",
+        fast_workers,
+        durations
+    );
+
+    // Only 1 thread should have probed Sentinel (1 acquire + 2 retries = 3 queries, not 8 * 3 = 24)
+    let probe_queries = sentinel.sentinel_query_count() - queries_before;
+    assert!(
+        probe_queries <= 4,
+        "Expected single probe thread (<=4 Sentinel queries), got {} queries",
+        probe_queries
+    );
+    assert_eq!(state.get_counter(COUNTER_STORE, "rb_flow"), 9);
 }
