@@ -8,7 +8,11 @@ use crate::state::{
 use dashmap::DashMap;
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
+
+const BACKEND_WARN_INTERVAL_MS: u64 = 5_000;
 
 const ENRICH_STORES: [&str; 7] = [
     WLC_PSQL_STORE,
@@ -49,8 +53,11 @@ pub struct StateStore {
     stores: DashMap<String, DashMap<String, Map<String, Value>>>,
     ttls: DashMap<String, DashMap<String, f64>>,
     counters: DashMap<String, DashMap<String, i64>>,
+    pending_counter_deltas: DashMap<(String, String), i64>,
     kv: DashMap<String, String>,
     backend: Option<Arc<dyn ClusterBackend>>,
+    created_at: Instant,
+    last_backend_warn_ms: AtomicU64,
 }
 
 impl Default for StateStore {
@@ -65,8 +72,11 @@ impl StateStore {
             stores: DashMap::new(),
             ttls: DashMap::new(),
             counters: DashMap::new(),
+            pending_counter_deltas: DashMap::new(),
             kv: DashMap::new(),
             backend: None,
+            created_at: Instant::now(),
+            last_backend_warn_ms: AtomicU64::new(0),
         }
     }
 
@@ -75,8 +85,29 @@ impl StateStore {
             stores: DashMap::new(),
             ttls: DashMap::new(),
             counters: DashMap::new(),
+            pending_counter_deltas: DashMap::new(),
             kv: DashMap::new(),
             backend: Some(backend),
+            created_at: Instant::now(),
+            last_backend_warn_ms: AtomicU64::new(0),
+        }
+    }
+
+    fn warn_backend_throttled(&self, op: &str, err: &anyhow::Error) {
+        // Offset by +1 so 0 reliably means "never warned yet".
+        let now_ms = (self.created_at.elapsed().as_millis() as u64).saturating_add(1);
+        let prev = self.last_backend_warn_ms.load(Ordering::Relaxed);
+        if prev == 0 || now_ms.saturating_sub(prev) >= BACKEND_WARN_INTERVAL_MS {
+            if self
+                .last_backend_warn_ms
+                .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                eprintln!(
+                    "Warning: Redis L2 {} failed ({}); continuing on local L1 state",
+                    op, err
+                );
+            }
         }
     }
 
@@ -107,7 +138,9 @@ impl StateStore {
         ttl_secs: Option<u64>,
     ) -> anyhow::Result<()> {
         if let Some(backend) = &self.backend {
-            backend.hset_record_with_ttl(store_name, record_key, &value, ttl_secs)?;
+            if let Err(e) = backend.hset_record_with_ttl(store_name, record_key, &value, ttl_secs) {
+                self.warn_backend_throttled("put_record_with_ttl", &e);
+            }
         }
         let store = self
             .stores
@@ -349,27 +382,47 @@ impl StateStore {
         datasource: &str,
         delta: i64,
     ) -> anyhow::Result<i64> {
-        let new_val = if let Some(backend) = &self.backend {
-            backend.hincrby_counter(counter_store, datasource, delta)?
+        if let Some(backend) = &self.backend {
+            let pending_key = (counter_store.to_string(), datasource.to_string());
+            let pending = self
+                .pending_counter_deltas
+                .remove(&pending_key)
+                .map(|(_, v)| v)
+                .unwrap_or(0);
+            let total_delta = pending.saturating_add(delta);
+
+            match backend.hincrby_counter(counter_store, datasource, total_delta) {
+                Ok(remote_val) => {
+                    let cstore = self
+                        .counters
+                        .entry(counter_store.to_string())
+                        .or_default();
+                    cstore.insert(datasource.to_string(), remote_val);
+                    Ok(remote_val)
+                }
+                Err(e) => {
+                    let mut pending_entry =
+                        self.pending_counter_deltas.entry(pending_key).or_insert(0);
+                    *pending_entry = pending_entry.saturating_add(total_delta);
+                    self.warn_backend_throttled("increment_counter", &e);
+                    let cstore = self
+                        .counters
+                        .entry(counter_store.to_string())
+                        .or_default();
+                    let mut entry = cstore.entry(datasource.to_string()).or_insert(0);
+                    *entry = entry.saturating_add(delta);
+                    Ok(*entry)
+                }
+            }
         } else {
             let cstore = self
                 .counters
                 .entry(counter_store.to_string())
                 .or_default();
             let mut entry = cstore.entry(datasource.to_string()).or_insert(0);
-            *entry += delta;
-            *entry
-        };
-
-        if self.backend.is_some() {
-            let cstore = self
-                .counters
-                .entry(counter_store.to_string())
-                .or_default();
-            cstore.insert(datasource.to_string(), new_val);
+            *entry = entry.saturating_add(delta);
+            Ok(*entry)
         }
-
-        Ok(new_val)
     }
 
     pub fn get_counter(&self, counter_store: &str, datasource: &str) -> i64 {
