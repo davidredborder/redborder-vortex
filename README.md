@@ -2,7 +2,7 @@
 
 `redborder-vortex` is a high-performance, native Rust stream processing and telemetry pipeline engine with an embedded Python (`pyo3`) plugin runtime for redBorder NG clusters.
 
-It directly processes declarative pipeline configurations (`pipelines.yml` and `.conf` pipeline stages) with an ultra-low memory footprint (~40 MB RSS vs. 1–4 GB on JVM runtimes) and zero JVM dependencies, achieving >200,000 events/sec per worker thread.
+It directly processes declarative pipeline configurations (`pipelines.yml` and `.conf` pipeline stages) with an ultra-low memory footprint (~40 MB RSS vs. 1–4 GB on JVM runtimes) and zero JVM dependencies, achieving >200,000 events/sec per worker thread
 
 ---
 
