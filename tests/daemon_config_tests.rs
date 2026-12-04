@@ -1,6 +1,10 @@
+use redborder_vortex::config::daemon_config::RedisConnectionTarget;
 use redborder_vortex::config::DaemonConfig;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Mutex;
+
+static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 #[test]
 fn test_daemon_config_yaml_parsing_and_redis_url_auth() {
@@ -232,6 +236,7 @@ nmsp.triangulation: false
 
 #[test]
 fn test_daemon_config_redis_url_env_var_fallback() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let cfg = DaemonConfig {
         redis_url: Some("redis://redis.service:26379".to_string()),
         redis_password: None,
@@ -249,4 +254,270 @@ fn test_daemon_config_redis_url_env_var_fallback() {
         Some("redis://:envsecret123@redis.service:26379".to_string())
     );
     std::env::remove_var("REDIS_PASSWORD");
+}
+
+#[test]
+fn test_daemon_config_sentinel_yaml_parsing_and_env_password() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::remove_var("REDIS_PASSWORD");
+
+    let pid = std::process::id();
+    let test_path = PathBuf::from(format!("/tmp/test_vortex_sentinel_cfg_{}.yml", pid));
+    fs::write(
+        &test_path,
+        r#"
+redis.sentinel.nodes:
+  - "redis://sentinel1.service:26380"
+  - "sentinel2.service:26380"
+redis.sentinel.master: "rb-master"
+redis.sentinel.password: "sent@pass:1"
+redis.url: "redis://redis.service:26379"
+redis.password: "datapass"
+"#,
+    )
+    .unwrap();
+
+    let cfg = DaemonConfig::load_from_file(&test_path).expect("Should parse Sentinel YAML config");
+    let _ = fs::remove_file(&test_path);
+
+    assert_eq!(
+        cfg.redis_sentinel_nodes,
+        Some(vec![
+            "redis://sentinel1.service:26380".to_string(),
+            "sentinel2.service:26380".to_string(),
+        ])
+    );
+    assert_eq!(cfg.redis_sentinel_master.as_deref(), Some("rb-master"));
+    assert_eq!(cfg.redis_sentinel_password.as_deref(), Some("sent@pass:1"));
+
+    assert_eq!(
+        cfg.redis_connection_target(),
+        Some(RedisConnectionTarget::Sentinel {
+            nodes: vec![
+                "redis://:sent%40pass%3A1@sentinel1.service:26380".to_string(),
+                "redis://:sent%40pass%3A1@sentinel2.service:26380".to_string(),
+            ],
+            master_name: "rb-master".to_string(),
+            password: Some("datapass".to_string()),
+            sentinel_password: Some("sent@pass:1".to_string()),
+            fallback_url: Some("redis://:datapass@redis.service:26379".to_string()),
+        })
+    );
+
+    // REDIS_PASSWORD env var fallback when redis.password is omitted
+    let env_cfg = DaemonConfig {
+        redis_sentinel_nodes: Some(vec!["sentinel1.service:26380".to_string()]),
+        redis_url: Some("redis://redis.service:26379".to_string()),
+        ..Default::default()
+    };
+    std::env::set_var("REDIS_PASSWORD", "envdatapass");
+    let target = env_cfg.redis_connection_target();
+    std::env::remove_var("REDIS_PASSWORD");
+
+    assert_eq!(
+        target,
+        Some(RedisConnectionTarget::Sentinel {
+            nodes: vec!["redis://sentinel1.service:26380".to_string()],
+            master_name: "mymaster".to_string(),
+            password: Some("envdatapass".to_string()),
+            sentinel_password: None,
+            fallback_url: Some("redis://:envdatapass@redis.service:26379".to_string()),
+        })
+    );
+}
+
+#[test]
+fn test_daemon_config_sentinel_defaults_and_node_normalization() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::remove_var("REDIS_PASSWORD");
+
+    let cfg = DaemonConfig {
+        redis_sentinel_nodes: Some(vec![
+            "  10.0.0.1:26380  ".to_string(),
+            "".to_string(),
+            "   ".to_string(),
+            "rediss://10.0.0.2:26380".to_string(),
+            "redis://:already@10.0.0.3:26380".to_string(),
+        ]),
+        redis_sentinel_master: Some("   ".to_string()),
+        redis_sentinel_password: Some("p/w%2".to_string()),
+        ..Default::default()
+    };
+
+    assert_eq!(
+        cfg.redis_connection_target(),
+        Some(RedisConnectionTarget::Sentinel {
+            nodes: vec![
+                "redis://:p%2Fw%252@10.0.0.1:26380".to_string(),
+                "rediss://:p%2Fw%252@10.0.0.2:26380".to_string(),
+                "redis://:already@10.0.0.3:26380".to_string(),
+            ],
+            master_name: "mymaster".to_string(),
+            password: None,
+            sentinel_password: Some("p/w%2".to_string()),
+            fallback_url: None,
+        })
+    );
+}
+
+#[test]
+fn test_daemon_config_connection_target_modes() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::remove_var("REDIS_PASSWORD");
+
+    // Empty sentinel nodes falls back to Standalone
+    let standalone_empty_sentinel = DaemonConfig {
+        redis_sentinel_nodes: Some(vec![]),
+        redis_url: Some("redis://127.0.0.1:26379".to_string()),
+        ..Default::default()
+    };
+    assert_eq!(
+        standalone_empty_sentinel.redis_connection_target(),
+        Some(RedisConnectionTarget::Standalone {
+            url: "redis://127.0.0.1:26379".to_string(),
+        })
+    );
+
+    // Absent sentinel nodes with redis.url -> Standalone
+    let standalone = DaemonConfig {
+        redis_url: Some("redis://127.0.0.1:26379".to_string()),
+        redis_password: Some("pw".to_string()),
+        ..Default::default()
+    };
+    assert_eq!(
+        standalone.redis_connection_target(),
+        Some(RedisConnectionTarget::Standalone {
+            url: "redis://:pw@127.0.0.1:26379".to_string(),
+        })
+    );
+
+    // Neither set -> None
+    let empty = DaemonConfig::default();
+    assert_eq!(empty.redis_connection_target(), None);
+}
+
+#[test]
+fn test_daemon_config_merge_sentinel_fields() {
+    let mut base = DaemonConfig {
+        redis_sentinel_nodes: Some(vec!["redis://s1:26380".to_string()]),
+        redis_sentinel_master: Some("mymaster".to_string()),
+        redis_sentinel_password: Some("sentpw".to_string()),
+        redis_url: Some("redis://redis.service:26379".to_string()),
+        redis_password: Some("datapw".to_string()),
+        ..Default::default()
+    };
+
+    // Overlay without Redis endpoint overrides preserves passwords & sentinel config
+    let overlay_non_redis = DaemonConfig {
+        path_settings: Some("/etc/logstash".to_string()),
+        redis_sentinel_master: Some("custom-master".to_string()),
+        ..Default::default()
+    };
+    base.merge(overlay_non_redis);
+    assert_eq!(
+        base.redis_sentinel_nodes,
+        Some(vec!["redis://s1:26380".to_string()])
+    );
+    assert_eq!(base.redis_sentinel_master.as_deref(), Some("custom-master"));
+    assert_eq!(base.redis_sentinel_password.as_deref(), Some("sentpw"));
+    assert_eq!(base.redis_password.as_deref(), Some("datapw"));
+
+    // Overlay overriding sentinel nodes and sentinel password updates them
+    let overlay_sentinel = DaemonConfig {
+        redis_sentinel_nodes: Some(vec!["redis://s2:26380".to_string()]),
+        redis_sentinel_password: Some("newsentpw".to_string()),
+        redis_password: Some("newdatapw".to_string()),
+        ..Default::default()
+    };
+    base.merge(overlay_sentinel);
+    assert_eq!(
+        base.redis_sentinel_nodes,
+        Some(vec!["redis://s2:26380".to_string()])
+    );
+    assert_eq!(base.redis_sentinel_password.as_deref(), Some("newsentpw"));
+    assert_eq!(base.redis_password.as_deref(), Some("newdatapw"));
+    assert_eq!(
+        base.redis_url, None,
+        "Overriding sentinel nodes without redis.url must clear stale base redis.url"
+    );
+}
+
+#[test]
+fn test_daemon_config_merge_redis_endpoint_switching_and_blank_sentinel_nodes() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::remove_var("REDIS_PASSWORD");
+
+    // (a) Overlay with only redis.url clears base Sentinel nodes and resolves to Standalone
+    let mut base_sentinel = DaemonConfig {
+        redis_sentinel_nodes: Some(vec!["redis://redis.service:26380".to_string()]),
+        redis_sentinel_master: Some("mymaster".to_string()),
+        redis_sentinel_password: Some("sentpw".to_string()),
+        redis_url: Some("redis://redis.service:26379".to_string()),
+        redis_password: Some("datapw".to_string()),
+        ..Default::default()
+    };
+    base_sentinel.merge(DaemonConfig {
+        redis_url: Some("redis://standalone.local:6379".to_string()),
+        ..Default::default()
+    });
+    assert_eq!(base_sentinel.redis_sentinel_nodes, None);
+    assert_eq!(base_sentinel.redis_sentinel_password, None);
+    assert_eq!(base_sentinel.redis_password, None);
+    assert_eq!(
+        base_sentinel.redis_connection_target(),
+        Some(RedisConnectionTarget::Standalone {
+            url: "redis://standalone.local:6379".to_string(),
+        })
+    );
+
+    // (b) Overlay with only non-empty redis.sentinel.nodes clears base redis.url (fallback_url == None)
+    let mut base_url = DaemonConfig {
+        redis_url: Some("redis://old-standalone:26379".to_string()),
+        redis_password: Some("oldpw".to_string()),
+        ..Default::default()
+    };
+    base_url.merge(DaemonConfig {
+        redis_sentinel_nodes: Some(vec!["sentinel-new:26380".to_string()]),
+        ..Default::default()
+    });
+    assert_eq!(base_url.redis_url, None);
+    assert_eq!(base_url.redis_password, None);
+    assert_eq!(
+        base_url.redis_connection_target(),
+        Some(RedisConnectionTarget::Sentinel {
+            nodes: vec!["redis://sentinel-new:26380".to_string()],
+            master_name: "mymaster".to_string(),
+            password: None,
+            sentinel_password: None,
+            fallback_url: None,
+        })
+    );
+
+    // (c) Overlay with blank-only redis.sentinel.nodes preserves base redis_url and redis_password
+    let mut base_with_creds = DaemonConfig {
+        redis_sentinel_nodes: Some(vec!["redis://s1:26380".to_string()]),
+        redis_sentinel_password: Some("sentpw".to_string()),
+        redis_url: Some("redis://redis.service:26379".to_string()),
+        redis_password: Some("keeppw".to_string()),
+        ..Default::default()
+    };
+    base_with_creds.merge(DaemonConfig {
+        redis_sentinel_nodes: Some(vec!["  ".to_string(), "".to_string()]),
+        ..Default::default()
+    });
+    assert_eq!(
+        base_with_creds.redis_url.as_deref(),
+        Some("redis://redis.service:26379")
+    );
+    assert_eq!(base_with_creds.redis_password.as_deref(), Some("keeppw"));
+    assert_eq!(
+        base_with_creds.redis_sentinel_password.as_deref(),
+        Some("sentpw")
+    );
+    assert_eq!(
+        base_with_creds.redis_connection_target(),
+        Some(RedisConnectionTarget::Standalone {
+            url: "redis://:keeppw@redis.service:26379".to_string(),
+        })
+    );
 }

@@ -5,8 +5,8 @@ use redborder_vortex::ipc::{
     default_socket_path, query_ipc, start_ipc_server_with_reload, ReloadRequest, ReloadResponse,
 };
 use redborder_vortex::state::{
-    spawn_postgres_sync_task, spawn_redis_pubsub_task, PostgresSyncConfig, StateStore,
-    SCRAMBLES_STORE, SENSOR_PSQL_STORE, WLC_PSQL_STORE,
+    spawn_postgres_sync_task, spawn_redis_pubsub_task, PostgresSyncConfig, RedisClusterBackend,
+    StateStore, SCRAMBLES_STORE, SENSOR_PSQL_STORE, WLC_PSQL_STORE,
 };
 use redborder_vortex::stats::StatsRegistry;
 use serde_json::{json, Map};
@@ -138,7 +138,7 @@ USAGE:
 
 OPTIONS:
     -c, --config <PATH>            Path to settings directory or config file
-        --path.settings <DIR>      Path to pipeline settings directory (default: /etc/logstash)
+        --path.settings <DIR>      Path to pipeline settings directory (default: /etc/redborder-vortex)
         --config.test_and_exit     Validate pipelines.yml and all .conf files and exit
     -t, --status                   Query running daemon status/stats over IPC socket
     -r, --reset                    Reset daemon statistics counters over IPC socket
@@ -319,7 +319,7 @@ fn run_benchmark() -> anyhow::Result<()> {
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
-    let mut settings_dir = "/etc/logstash".to_string();
+    let mut settings_dir = "/etc/redborder-vortex".to_string();
     let mut custom_settings = false;
     let mut socket_path = default_socket_path();
     let mut custom_socket = false;
@@ -468,22 +468,39 @@ async fn main() {
         process::exit(0);
     }
 
-    // Configure StateStore (Redis L2 if configured, else standalone)
-    let (state, redis_client_opt) = if let Some(ref dc) = daemon_config {
-        if let Some(redis_url) = dc.full_redis_url() {
-            match StateStore::new_with_redis(&redis_url) {
-                Ok(store) => {
-                    println!("Connected to Redis cluster state backend");
+    // Configure StateStore (Redis L2 if configured, else standalone).
+    // Skip Redis connection retries during --config.test_and_exit offline validation.
+    let (state, redis_connector_opt) = if mode_test_and_exit {
+        (Arc::new(StateStore::new_standalone()), None)
+    } else if let Some(ref dc) = daemon_config {
+        if let Some(target) = dc.redis_connection_target() {
+            match RedisClusterBackend::from_target_with_retries(
+                &target,
+                5,
+                &[
+                    Duration::from_secs(1),
+                    Duration::from_secs(2),
+                    Duration::from_secs(2),
+                    Duration::from_secs(2),
+                ],
+            ) {
+                Ok(backend) => {
+                    let backend = Arc::new(backend);
+                    let connector = backend.connector();
+                    println!(
+                        "Connected to Redis cluster state backend via {}",
+                        connector.describe()
+                    );
+                    let store = StateStore::with_backend(backend);
                     if let Err(e) = store.sync_from_backend() {
                         eprintln!("Warning: Initial state sync from Redis failed: {}", e);
                     }
-                    let client = redis::Client::open(redis_url.as_str()).ok();
-                    (Arc::new(store), client)
+                    (Arc::new(store), Some(connector))
                 }
                 Err(e) => {
                     eprintln!(
-                        "Warning: Failed to connect to Redis at {}: {} (falling back to in-memory state)",
-                        redis_url, e
+                        "Warning: Failed to connect to Redis after retries: {} (falling back to in-memory state)",
+                        e
                     );
                     (Arc::new(StateStore::new_standalone()), None)
                 }
@@ -573,8 +590,8 @@ async fn main() {
             }
 
             // Launch Redis pub/sub real-time cross-node sync task if configured
-            if let Some(client) = redis_client_opt {
-                spawn_redis_pubsub_task(client, state.clone(), daemon_shutdown_rx.clone());
+            if let Some(connector) = redis_connector_opt {
+                spawn_redis_pubsub_task(connector, state.clone(), daemon_shutdown_rx.clone());
             }
 
             let rbwindow_engine = engine_arc.clone();
