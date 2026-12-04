@@ -49,6 +49,7 @@ struct MockRedisServer {
     state: Arc<Mutex<MockServerState>>,
     readonly: Arc<AtomicBool>,
     drop_on_write: Arc<AtomicBool>,
+    blackhole: Arc<AtomicBool>,
     disconnect_subscribers: Arc<AtomicBool>,
     subscriber_count: Arc<AtomicUsize>,
     auth_count: Arc<AtomicUsize>,
@@ -69,6 +70,7 @@ impl MockRedisServer {
         }));
         let readonly = Arc::new(AtomicBool::new(false));
         let drop_on_write = Arc::new(AtomicBool::new(false));
+        let blackhole = Arc::new(AtomicBool::new(false));
         let disconnect_subscribers = Arc::new(AtomicBool::new(false));
         let subscriber_count = Arc::new(AtomicUsize::new(0));
         let auth_count = Arc::new(AtomicUsize::new(0));
@@ -77,6 +79,7 @@ impl MockRedisServer {
         let st = Arc::clone(&state);
         let ro = Arc::clone(&readonly);
         let dow = Arc::clone(&drop_on_write);
+        let bh = Arc::clone(&blackhole);
         let ds = Arc::clone(&disconnect_subscribers);
         let sc = Arc::clone(&subscriber_count);
         let ac = Arc::clone(&auth_count);
@@ -90,12 +93,13 @@ impl MockRedisServer {
                         let c_st = Arc::clone(&st);
                         let c_ro = Arc::clone(&ro);
                         let c_dow = Arc::clone(&dow);
+                        let c_bh = Arc::clone(&bh);
                         let c_ds = Arc::clone(&ds);
                         let c_sc = Arc::clone(&sc);
                         let c_ac = Arc::clone(&ac);
                         let c_sd = Arc::clone(&sd);
                         client_handles.push(thread::spawn(move || {
-                            handle_client(stream, c_st, c_ro, c_dow, c_ds, c_sc, c_ac, c_sd);
+                            handle_client(stream, c_st, c_ro, c_dow, c_bh, c_ds, c_sc, c_ac, c_sd);
                         }));
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -114,6 +118,7 @@ impl MockRedisServer {
             state,
             readonly,
             drop_on_write,
+            blackhole,
             disconnect_subscribers,
             subscriber_count,
             auth_count,
@@ -174,6 +179,10 @@ impl MockRedisServer {
 
     fn set_drop_on_write(&self, val: bool) {
         self.drop_on_write.store(val, Ordering::SeqCst);
+    }
+
+    fn set_blackhole(&self, val: bool) {
+        self.blackhole.store(val, Ordering::SeqCst);
     }
 
     fn set_disconnect_subscribers(&self, val: bool) {
@@ -267,6 +276,7 @@ fn handle_client(
     state: Arc<Mutex<MockServerState>>,
     readonly: Arc<AtomicBool>,
     drop_on_write: Arc<AtomicBool>,
+    blackhole: Arc<AtomicBool>,
     disconnect_subscribers: Arc<AtomicBool>,
     subscriber_count: Arc<AtomicUsize>,
     auth_count: Arc<AtomicUsize>,
@@ -284,6 +294,12 @@ fn handle_client(
         if args.is_empty() {
             continue;
         }
+        if blackhole.load(Ordering::SeqCst) {
+            while !shutdown.load(Ordering::Relaxed) && blackhole.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(20));
+            }
+            break;
+        }
         let cmd = args[0].to_ascii_uppercase();
         {
             let mut guard = state.lock().unwrap();
@@ -292,14 +308,17 @@ fn handle_client(
 
         if cmd == "AUTH" {
             let expected = state.lock().unwrap().expected_password.clone();
-            let provided = if args.len() >= 3 {
-                args[2].as_str()
+            let (username, provided) = if args.len() >= 3 {
+                (Some(args[1].as_str()), args[2].as_str())
             } else if args.len() == 2 {
-                args[1].as_str()
+                (None, args[1].as_str())
             } else {
-                ""
+                (None, "")
             };
             let reply = match expected {
+                Some(_) if username == Some("restricted") => {
+                    "-WRONGPASS invalid username-password pair\r\n"
+                }
                 Some(ref pw) if pw == provided => {
                     authed = true;
                     auth_count.fetch_add(1, Ordering::SeqCst);
@@ -1255,4 +1274,264 @@ fn test_failover_cooldown_single_probe_prevents_thundering_herd() {
         probe_queries
     );
     assert_eq!(state.get_counter(COUNTER_STORE, "rb_flow"), 9);
+}
+
+#[test]
+fn test_blackhole_sentinel1_fails_over_to_sentinel2_without_hanging_or_blocking_workers() {
+    let master1 = MockRedisServer::start(
+        MockRole::Master { replicas: vec![] },
+        Some("master-secret".to_string()),
+    );
+    let master2 = MockRedisServer::start(
+        MockRole::Master { replicas: vec![] },
+        Some("master-secret".to_string()),
+    );
+    let sentinel1 = MockRedisServer::start(MockRole::Sentinel, Some("sentinel-secret".to_string()));
+    let sentinel2 = MockRedisServer::start(MockRole::Sentinel, Some("sentinel-secret".to_string()));
+
+    // Initially sentinel1 is first in the list and resolves master1; sentinel2 knows master2
+    sentinel1.set_sentinel_master("mymaster", "127.0.0.1", master1.port, "master");
+    sentinel2.set_sentinel_master("mymaster", "127.0.0.1", master2.port, "master");
+
+    let target = RedisConnectionTarget::Sentinel {
+        nodes: vec![
+            format!("redis://127.0.0.1:{}", sentinel1.port),
+            format!("redis://127.0.0.1:{}", sentinel2.port),
+        ],
+        master_name: "mymaster".to_string(),
+        password: Some("master-secret".to_string()),
+        sentinel_password: Some("sentinel-secret".to_string()),
+        fallback_url: None,
+    };
+
+    let backend = Arc::new(RedisClusterBackend::from_target(&target).expect("initial connect via sentinel1"));
+    let state = Arc::new(StateStore::with_backend(Arc::clone(&backend) as Arc<dyn ClusterBackend>));
+
+    // Warm pooled connection on master1
+    state.increment_counter(COUNTER_STORE, "rb_flow", 1).unwrap();
+    assert_eq!(
+        master1.get_hash_field("rb:counters:counterStore", "rb_flow").as_deref(),
+        Some("1")
+    );
+    master2.set_hash_field("rb:counters:counterStore", "rb_flow", "1");
+
+    // Simulate hard crash of node1: sentinel1 stops replying even to AUTH (TCP blackhole)
+    // and master1 drops writes.
+    sentinel1.set_blackhole(true);
+    master1.set_drop_on_write(true);
+
+    // 8 concurrent workers hit the crashed master1 simultaneously.
+    // 1 probe thread must time out on sentinel1 AUTH in 2s, fail over to sentinel2, and recover master2;
+    // the other 7 workers must fast-fail to L1 without queueing behind a Sentinel lock.
+    let wave_start = Instant::now();
+    let barrier = Arc::new(std::sync::Barrier::new(8));
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let st = Arc::clone(&state);
+        let b = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            b.wait();
+            let t0 = Instant::now();
+            st.increment_counter(COUNTER_STORE, "rb_flow", 1)
+                .expect("worker must not fail during node1 crash");
+            t0.elapsed()
+        }));
+    }
+
+    let mut durations: Vec<Duration> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let total_wave = wave_start.elapsed();
+    durations.sort();
+
+    assert!(
+        total_wave < Duration::from_secs(5),
+        "Failover past blackholed sentinel1 (with AUTH) must complete within 5s (took {:?})",
+        total_wave
+    );
+
+    let fast_workers = durations
+        .iter()
+        .filter(|d| **d < Duration::from_millis(200))
+        .count();
+    assert!(
+        fast_workers >= 7,
+        "Expected >=7 concurrent workers to fast-fail to L1 without blocking behind dead sentinel1 probe, got {} (durations: {:?})",
+        fast_workers,
+        durations
+    );
+
+    // Now that sentinel2 succeeded and became preferred, even a full refresh_master() + get_connection()
+    // must hit sentinel2 FIRST (<300ms) instead of timing out 2s on dead sentinel1 again!
+    let t_next = Instant::now();
+    backend
+        .connector()
+        .refresh_master()
+        .expect("refresh via preferred sentinel2");
+    let _ = backend
+        .connector()
+        .get_connection()
+        .expect("fresh conn via preferred sentinel2");
+    let next_elapsed = t_next.elapsed();
+    assert!(
+        next_elapsed < Duration::from_millis(300),
+        "Preferred Sentinel should now be sentinel2 (<300ms), not dead sentinel1 (took {:?})",
+        next_elapsed
+    );
+
+    // Send 1 more increment to ensure all buffered L1 deltas flush cleanly to master2 (1 + 8 + 1 = 10)
+    state.increment_counter(COUNTER_STORE, "rb_flow", 1).unwrap();
+    assert_eq!(
+        master2.get_hash_field("rb:counters:counterStore", "rb_flow").as_deref(),
+        Some("10"),
+        "All buffered deltas must flush to master2 after recovering via sentinel2"
+    );
+    assert!(
+        sentinel2.auth_count() >= 1 && master2.auth_count() >= 1,
+        "Expected authenticated connections to sentinel2 and master2"
+    );
+}
+
+#[test]
+fn test_blackhole_master1_and_sentinel1_auth_and_pubsub_epoch_recovery() {
+    let master1 = MockRedisServer::start(
+        MockRole::Master { replicas: vec![] },
+        Some("master-secret".to_string()),
+    );
+    let master2 = MockRedisServer::start(
+        MockRole::Master { replicas: vec![] },
+        Some("master-secret".to_string()),
+    );
+    let sentinel1 = MockRedisServer::start(MockRole::Sentinel, Some("sentinel-secret".to_string()));
+    let sentinel2 = MockRedisServer::start(MockRole::Sentinel, Some("sentinel-secret".to_string()));
+
+    sentinel1.set_sentinel_master("mymaster", "127.0.0.1", master1.port, "master");
+    sentinel2.set_sentinel_master("mymaster", "127.0.0.1", master2.port, "master");
+
+    let payload = json!({
+        "op": "hset",
+        "store": SENSOR_PSQL_STORE,
+        "key": "sensor-blackhole",
+        "data": {"namespace_uuid": "ns-blackhole"}
+    })
+    .to_string();
+    master2.set_pubsub_publish_on_subscribe(&payload);
+
+    let target = RedisConnectionTarget::Sentinel {
+        nodes: vec![
+            format!("redis://127.0.0.1:{}", sentinel1.port),
+            format!("redis://127.0.0.1:{}", sentinel2.port),
+        ],
+        master_name: "mymaster".to_string(),
+        password: Some("master-secret".to_string()),
+        sentinel_password: Some("sentinel-secret".to_string()),
+        fallback_url: None,
+    };
+
+    let backend = Arc::new(RedisClusterBackend::from_target(&target).expect("connect via sentinel1"));
+    let connector = backend.connector();
+    let state = Arc::new(StateStore::with_backend(Arc::clone(&backend) as Arc<dyn ClusterBackend>));
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    rt.block_on(async {
+        spawn_redis_pubsub_task(Arc::clone(&connector), Arc::clone(&state), shutdown_rx);
+    });
+
+    // Wait for pubsub to subscribe to master1
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while master1.subscriber_count() == 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        master1.subscriber_count() >= 1,
+        "Expected pubsub task to subscribe to master1"
+    );
+
+    // Hard-crash node1: BOTH master1 and sentinel1 become silent TCP blackholes (no FIN/RST).
+    master1.set_blackhole(true);
+    sentinel1.set_blackhole(true);
+
+    // Worker A hits blackholed master1 -> times out in 2s -> times out on sentinel1 AUTH in 2s ->
+    // recovers master2 via sentinel2 (~4.1s total).
+    // Meanwhile spawn a stale Worker B 600ms later while master1 is still blackholed? No: once
+    // Worker A finishes its 2s timeout on master1, it sets probe_in_flight=true, so start Worker B
+    // at +100ms (before Worker A sets probe_in_flight) so Worker B ALSO blocks on master1's 2s
+    // timeout and finishes AFTER Worker A has started probing / recovered.
+    let st_a = Arc::clone(&state);
+    let st_b = Arc::clone(&state);
+    let start = Instant::now();
+    let h_a = thread::spawn(move || st_a.increment_counter(COUNTER_STORE, "rb_flow", 1));
+    thread::sleep(Duration::from_millis(100));
+    let h_b = thread::spawn(move || st_b.increment_counter(COUNTER_STORE, "rb_flow", 1));
+
+    h_a.join().unwrap().expect("worker A must succeed");
+    h_b.join().unwrap().expect("worker B must succeed");
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(7),
+        "Full blackhole master1 + sentinel1 failover must finish within 7s (took {:?})",
+        elapsed
+    );
+
+    // Immediately verify master2 is healthy and fast (not wiped by stale worker B)
+    let t_fast = Instant::now();
+    state.increment_counter(COUNTER_STORE, "rb_flow", 1).unwrap();
+    assert!(
+        t_fast.elapsed() < Duration::from_millis(300),
+        "Post-failover write to master2 should be fast (<300ms), took {:?}",
+        t_fast.elapsed()
+    );
+    assert_eq!(
+        master2.get_hash_field("rb:counters:counterStore", "rb_flow").as_deref(),
+        Some("3"),
+        "All 3 increments must be reflected on master2"
+    );
+
+    // Pubsub was silently subscribed to blackholed master1 (no FIN/RST).
+    // It must detect the connector epoch bump on its 500ms read timeout, reconnect to master2,
+    // and deliver the pubsub update into L1 state within 3s!
+    let ps_deadline = Instant::now() + Duration::from_secs(3);
+    while state.get_record(SENSOR_PSQL_STORE, "sensor-blackhole").is_none()
+        && Instant::now() < ps_deadline
+    {
+        thread::sleep(Duration::from_millis(25));
+    }
+    let rec = state.get_record(SENSOR_PSQL_STORE, "sensor-blackhole");
+
+    let _ = shutdown_tx.send(true);
+    master2.set_disconnect_subscribers(true);
+    rt.shutdown_timeout(Duration::from_secs(2));
+
+    let rec = rec.expect(
+        "Pubsub task must detect master epoch change on blackholed master1 and reconnect to master2",
+    );
+    assert_eq!(
+        rec.get("namespace_uuid").and_then(|v| v.as_str()),
+        Some("ns-blackhole")
+    );
+}
+
+#[test]
+fn test_acl_username_wrongpass_does_not_fallback_to_default_user() {
+    let master = MockRedisServer::start(
+        MockRole::Master { replicas: vec![] },
+        Some("default-pw".to_string()),
+    );
+
+    // Connecting as ACL user `restricted` with `default`'s password must fail with WRONGPASS
+    // and MUST NOT silently retry password-only `AUTH default-pw` as the `default` user.
+    let url = format!("redis://restricted:default-pw@127.0.0.1:{}", master.port);
+    let err = match RedisClusterBackend::new(&url) {
+        Ok(_) => panic!("restricted ACL user must NOT fall back to default user"),
+        Err(e) => e,
+    };
+    assert!(
+        err.to_string().contains("WRONGPASS"),
+        "Expected WRONGPASS error, got: {}",
+        err
+    );
+    assert_eq!(
+        master.auth_count(),
+        0,
+        "Must not have authenticated as default user after WRONGPASS"
+    );
 }
