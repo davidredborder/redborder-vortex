@@ -6,6 +6,8 @@ After=network.target
 ExecStart=/usr/bin/redborder-vortex --path.settings /etc/redborder-vortex
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=always
+# One librdkafka client per kafka output/worker; default 1024 is exhausted when brokers are unreachable
+LimitNOFILE=65536
 User=redborder-vortex
 Group=redborder-vortex
 RuntimeDirectory=redborder-vortex
