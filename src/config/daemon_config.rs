@@ -15,6 +15,12 @@ pub struct DaemonConfig {
     pub redis_url: Option<String>,
     #[serde(rename = "redis.password")]
     pub redis_password: Option<String>,
+    #[serde(rename = "redis.sentinel.nodes")]
+    pub redis_sentinel_nodes: Option<Vec<String>>,
+    #[serde(rename = "redis.sentinel.master")]
+    pub redis_sentinel_master: Option<String>,
+    #[serde(rename = "redis.sentinel.password")]
+    pub redis_sentinel_password: Option<String>,
     #[serde(rename = "plugins.dir")]
     pub plugins_dir: Option<String>,
 
@@ -31,11 +37,27 @@ pub struct DaemonConfig {
 
     #[serde(rename = "kafka.auto_key_mac_topics")]
     pub kafka_auto_key_mac_topics: Option<Vec<String>>,
+    #[serde(rename = "kafka.message_timeout_ms")]
+    pub kafka_message_timeout_ms: Option<u64>,
 
     #[serde(rename = "nmsp.triangulation")]
     pub nmsp_triangulation: Option<bool>,
     #[serde(rename = "nmsp.triangulation_min_aps")]
     pub nmsp_triangulation_min_aps: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RedisConnectionTarget {
+    Standalone {
+        url: String,
+    },
+    Sentinel {
+        nodes: Vec<String>,
+        master_name: String,
+        password: Option<String>,
+        sentinel_password: Option<String>,
+        fallback_url: Option<String>,
+    },
 }
 
 impl DaemonConfig {
@@ -53,25 +75,71 @@ impl DaemonConfig {
         }
     }
 
-    pub fn full_redis_url(&self) -> Option<String> {
-        let raw_url = self.redis_url.as_ref()?;
-        let password_candidate = self
-            .redis_password
+    fn resolved_redis_password(&self) -> Option<String> {
+        self.redis_password
             .as_deref()
             .filter(|p| !p.is_empty())
             .map(|s| s.to_string())
-            .or_else(|| std::env::var("REDIS_PASSWORD").ok().filter(|p| !p.is_empty()));
-        if let Some(ref pass) = password_candidate {
-            if !raw_url.contains('@') {
-                let encoded_pass = percent_encode_password(pass);
-                if let Some(stripped) = raw_url.strip_prefix("redis://") {
-                    return Some(format!("redis://:{}@{}", encoded_pass, stripped));
-                } else if let Some(stripped) = raw_url.strip_prefix("rediss://") {
-                    return Some(format!("rediss://:{}@{}", encoded_pass, stripped));
-                }
-            }
+            .or_else(|| std::env::var("REDIS_PASSWORD").ok().filter(|p| !p.is_empty()))
+    }
+
+    pub fn full_redis_url(&self) -> Option<String> {
+        let raw_url = self.redis_url.as_ref()?;
+        if let Some(ref pass) = self.resolved_redis_password() {
+            return Some(inject_redis_password(raw_url, pass));
         }
         Some(raw_url.clone())
+    }
+
+    pub fn redis_connection_target(&self) -> Option<RedisConnectionTarget> {
+        let sentinel_password = self
+            .redis_sentinel_password
+            .as_deref()
+            .filter(|p| !p.is_empty())
+            .map(|s| s.to_string());
+
+        if let Some(raw_nodes) = &self.redis_sentinel_nodes {
+            let nodes: Vec<String> = raw_nodes
+                .iter()
+                .filter_map(|entry| {
+                    let trimmed = entry.trim();
+                    if trimmed.is_empty() {
+                        return None;
+                    }
+                    let normalized = if trimmed.contains("://") {
+                        trimmed.to_string()
+                    } else {
+                        format!("redis://{}", trimmed)
+                    };
+                    Some(match &sentinel_password {
+                        Some(pw) => inject_redis_password(&normalized, pw),
+                        None => normalized,
+                    })
+                })
+                .collect();
+
+            if !nodes.is_empty() {
+                let master_name = self
+                    .redis_sentinel_master
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("mymaster")
+                    .to_string();
+                let password = self.resolved_redis_password();
+                let fallback_url = self.full_redis_url();
+                return Some(RedisConnectionTarget::Sentinel {
+                    nodes,
+                    master_name,
+                    password,
+                    sentinel_password,
+                    fallback_url,
+                });
+            }
+        }
+
+        self.full_redis_url()
+            .map(|url| RedisConnectionTarget::Standalone { url })
     }
 
     pub fn merge(&mut self, other: DaemonConfig) {
@@ -84,11 +152,41 @@ impl DaemonConfig {
         if other.ipc_socket.is_some() {
             self.ipc_socket = other.ipc_socket;
         }
-        if other.redis_url.is_some() {
+        let other_has_url = other.redis_url.is_some();
+        let other_has_non_empty_sentinel = other
+            .redis_sentinel_nodes
+            .as_ref()
+            .is_some_and(|nodes| nodes.iter().any(|n| !n.trim().is_empty()));
+
+        if other_has_url {
             self.redis_url = other.redis_url;
+            if other.redis_sentinel_nodes.is_none() {
+                self.redis_sentinel_nodes = None;
+                self.redis_sentinel_password = None;
+            }
             if other.redis_password.is_none() {
                 self.redis_password = None;
             }
+        }
+        if let Some(nodes) = other.redis_sentinel_nodes {
+            self.redis_sentinel_nodes = Some(nodes);
+            if other_has_non_empty_sentinel {
+                if !other_has_url {
+                    self.redis_url = None;
+                }
+                if other.redis_sentinel_password.is_none() {
+                    self.redis_sentinel_password = None;
+                }
+                if other.redis_password.is_none() {
+                    self.redis_password = None;
+                }
+            }
+        }
+        if other.redis_sentinel_master.is_some() {
+            self.redis_sentinel_master = other.redis_sentinel_master;
+        }
+        if other.redis_sentinel_password.is_some() {
+            self.redis_sentinel_password = other.redis_sentinel_password;
         }
         if other.redis_password.is_some() {
             self.redis_password = other.redis_password;
@@ -116,6 +214,9 @@ impl DaemonConfig {
         }
         if other.kafka_auto_key_mac_topics.is_some() {
             self.kafka_auto_key_mac_topics = other.kafka_auto_key_mac_topics;
+        }
+        if other.kafka_message_timeout_ms.is_some() {
+            self.kafka_message_timeout_ms = other.kafka_message_timeout_ms;
         }
         if other.nmsp_triangulation.is_some() {
             self.nmsp_triangulation = other.nmsp_triangulation;
@@ -169,6 +270,18 @@ impl DaemonConfig {
             (None, None) => None,
         }
     }
+}
+
+pub(crate) fn inject_redis_password(raw_url: &str, pass: &str) -> String {
+    if !raw_url.contains('@') {
+        let encoded_pass = percent_encode_password(pass);
+        if let Some(stripped) = raw_url.strip_prefix("redis://") {
+            return format!("redis://:{}@{}", encoded_pass, stripped);
+        } else if let Some(stripped) = raw_url.strip_prefix("rediss://") {
+            return format!("rediss://:{}@{}", encoded_pass, stripped);
+        }
+    }
+    raw_url.to_string()
 }
 
 fn percent_encode_password(s: &str) -> String {
